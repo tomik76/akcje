@@ -2,26 +2,17 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
-	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
+	"github.com/tomik76/akcje/internal/agent"
 	"github.com/tomik76/akcje/internal/analyzer"
 	"github.com/tomik76/akcje/internal/collector"
-	"github.com/tomik76/akcje/internal/models"
-	"github.com/tomik76/akcje/internal/scoring"
 	"github.com/tomik76/akcje/internal/storage"
-	"github.com/tomik76/akcje/internal/watchlist"
-)
-
-var (
-	corpForms = []string{"10-K", "10-Q", "8-K"}
-	form4Only = []string{"4"}
+	"github.com/tomik76/akcje/internal/web"
 )
 
 func main() {
@@ -32,23 +23,50 @@ func main() {
 }
 
 func run() error {
+	guiMode := flag.Bool("gui", false, "start local Polish web GUI on -addr (default 127.0.0.1:8080)")
+	addr := flag.String("addr", "127.0.0.1:8080", "listen address for -gui (localhost only by default)")
+
 	watchlistPath := flag.String("watchlist", "configs/watchlist.json", "path to JSON watchlist file")
 	userAgent := flag.String("user-agent", "", "SEC EDGAR User-Agent header (or set SEC_USER_AGENT env var)")
 	model := flag.String("model", "", "Gemini model ID (default: gemini-3.5-flash-lite, or GEMINI_MODEL env var)")
 	macroNote := flag.String("macro", "", "optional extra macro note appended to live FRED indicators")
-	limit := flag.Int("limit", 0, "max companies to scan (0 = all)")
+	limit := flag.Int("limit", 0, "max companies to scan in CLI mode (0 = all)")
 	filingsPerCo := flag.Int("filings", 5, "number of recent 10-K/10-Q/8-K filings per company")
 	form4Days := flag.Int("form4-days", 60, "lookback days for Form 4 insider XML trades")
 	newsMax := flag.Int("news", 8, "max recent RSS news headlines per company (0 = disable)")
 	ledgerPath := flag.String("ledger", "data/predictions.jsonl", "JSONL prediction history file (empty = disable)")
 	gradeMode := flag.Bool("grade", false, "grade due (28-day-old) predictions in the ledger and exit")
-	outPath := flag.String("out", "", "optional path to write JSON snapshot (e.g. data/latest_analysis.json)")
+	outPath := flag.String("out", "data/latest_analysis.json", "path to save/load latest JSON snapshot")
 	flag.Parse()
 
-	marketClient := collector.NewMarketClient()
-	asOf := time.Now().UTC().Format("2006-01-02")
+	ua := strings.TrimSpace(*userAgent)
+	if ua == "" {
+		ua = strings.TrimSpace(os.Getenv("SEC_USER_AGENT"))
+	}
+	apiKey := strings.TrimSpace(os.Getenv("GEMINI_API_KEY"))
+	chosenModel := strings.TrimSpace(*model)
+	if chosenModel == "" {
+		chosenModel = strings.TrimSpace(os.Getenv("GEMINI_MODEL"))
+	}
+	if chosenModel == "" {
+		chosenModel = analyzer.DefaultModel
+	}
 
-	// Mode 1: grade matured 28-day predictions (no SEC/Gemini keys needed).
+	// Mode 1: embedded Polish localhost Web GUI.
+	if *guiMode {
+		srv := web.NewServer(web.Config{
+			Addr:          *addr,
+			WatchlistPath: *watchlistPath,
+			LedgerPath:    *ledgerPath,
+			OutPath:       *outPath,
+			UserAgent:     ua,
+			APIKey:        apiKey,
+			DefaultModel:  chosenModel,
+		})
+		return srv.ListenAndServe()
+	}
+
+	// Mode 2: grade matured 28-day predictions (no SEC/Gemini keys needed).
 	if *gradeMode {
 		if strings.TrimSpace(*ledgerPath) == "" {
 			return fmt.Errorf("-ledger path is required with -grade")
@@ -56,6 +74,8 @@ func run() error {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 
+		marketClient := collector.NewMarketClient()
+		asOf := time.Now().UTC().Format("2006-01-02")
 		rep, err := storage.GradeDue(ctx, *ledgerPath, asOf, marketClient.FetchCloseOnOrAfter)
 		if err != nil {
 			return err
@@ -78,197 +98,35 @@ func run() error {
 		return nil
 	}
 
-	// Mode 2: full live research & scoring run.
-	ua := strings.TrimSpace(*userAgent)
-	if ua == "" {
-		ua = strings.TrimSpace(os.Getenv("SEC_USER_AGENT"))
-	}
-
-	companies, err := watchlist.Load(*watchlistPath)
-	if err != nil {
-		return err
-	}
-	if *limit > 0 && *limit < len(companies) {
-		companies = companies[:*limit]
-	}
-
-	edgar, err := collector.NewEDGARClient(ua)
-	if err != nil {
-		return err
-	}
-	newsClient := collector.NewNewsClient()
-
-	var llmClient *analyzer.Client
-	modelUsed := "quant-only"
-	if apiKey := strings.TrimSpace(os.Getenv("GEMINI_API_KEY")); apiKey != "" {
-		chosenModel := strings.TrimSpace(*model)
-		if chosenModel == "" {
-			chosenModel = strings.TrimSpace(os.Getenv("GEMINI_MODEL"))
-		}
-		llmClient, err = analyzer.NewClient(apiKey, chosenModel)
-		if err != nil {
-			return err
-		}
-		modelUsed = llmClient.Model()
-		fmt.Printf("LLM enabled: %s\n", modelUsed)
-	} else {
-		fmt.Println("LLM disabled (GEMINI_API_KEY not set) — running quantitative mode.")
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Minute)
+	// Mode 3: standard CLI run.
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
 	defer cancel()
 
-	marketCtx, mErr := marketClient.FetchMacro(ctx)
-	if mErr != nil {
-		fmt.Fprintf(os.Stderr, "warning: FRED macro error: %v\n", mErr)
-	}
-	combinedMacro := marketCtx.MacroSummary
-	if extra := strings.TrimSpace(*macroNote); extra != "" {
-		if combinedMacro != "" {
-			combinedMacro += " | Note: " + extra
-		} else {
-			combinedMacro = extra
-		}
-	}
-	marketCtx.MacroSummary = combinedMacro
-	if combinedMacro != "" {
-		fmt.Printf("Macro: %s\n", combinedMacro)
-	}
-
-	dueDate := time.Now().UTC().AddDate(0, 0, 28).Format("2006-01-02")
-	results := make([]models.AnalysisResult, 0, len(companies))
-	prices := make(map[string]*collector.PriceSnapshot, len(companies))
-	ledgerEntries := make([]storage.PredictionRecord, 0, len(companies))
-
-	for _, comp := range companies {
-		fmt.Printf("\nScanning %s (%s)...\n", comp.Ticker, comp.Name)
-
-		corpFilings, err := edgar.FetchRecentFilings(ctx, comp, corpForms, *filingsPerCo)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "  warning: corporate filings error for %s: %v\n", comp.Ticker, err)
-			continue
-		}
-
-		f4Filings, f4Err := edgar.FetchRecentFilings(ctx, comp, form4Only, 15)
-		var insider *models.InsiderSummary
-		if f4Err != nil {
-			fmt.Fprintf(os.Stderr, "  warning: Form 4 list error for %s: %v\n", comp.Ticker, f4Err)
-		} else {
-			insider, err = edgar.FetchForm4Summary(ctx, f4Filings, *form4Days)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "  warning: Form 4 XML error for %s: %v\n", comp.Ticker, err)
-			}
-		}
-
-		fin, finErr := edgar.FetchLatestFinancials(ctx, comp)
-		if finErr != nil {
-			fmt.Fprintf(os.Stderr, "  warning: financials error for %s: %v\n", comp.Ticker, finErr)
-		}
-
-		var headlines []models.SourceDocument
-		if *newsMax > 0 {
-			var nErr error
-			headlines, nErr = newsClient.FetchCompanyNews(ctx, comp, *newsMax)
-			if nErr != nil {
-				fmt.Fprintf(os.Stderr, "  warning: news skipped for %s: %v\n", comp.Ticker, nErr)
-			} else {
-				fmt.Printf("  news headlines loaded: %d\n", len(headlines))
-			}
-		}
-
-		priceSnap, pErr := marketClient.FetchPriceSnapshot(ctx, comp.Ticker)
-		if pErr != nil {
-			fmt.Fprintf(os.Stderr, "  warning: price fetch skipped for %s: %v\n", comp.Ticker, pErr)
-		} else {
-			prices[comp.Ticker] = priceSnap
-		}
-
-		var sig *analyzer.Signal
-		if llmClient != nil {
-			var snippet8K string
-			for _, f := range corpFilings {
-				if f.Form == "8-K" && f.PrimaryDocURL != "" {
-					if txt, err := edgar.FetchFilingSnippet(ctx, f.PrimaryDocURL, 3500); err == nil {
-						snippet8K = txt
-					}
-					break
-				}
-			}
-			companyMacro := combinedMacro
-			if priceSnap != nil {
-				priceLine := fmt.Sprintf("Recent stock price: $%.2f (as of %s, 4W change %+.1f%%, vs 3M high %+.1f%%)",
-					priceSnap.Price, priceSnap.AsOfDate, priceSnap.Return4WPct, priceSnap.DistFrom3MHighPct)
-				if companyMacro != "" {
-					companyMacro += " | " + priceLine
-				} else {
-					companyMacro = priceLine
-				}
-			}
-			sig, err = llmClient.AnalyzeCompany(ctx, analyzer.CompanyInput{
-				Company:      comp,
-				AsOfDate:     asOf,
-				Financials:   fin,
-				Insider:      insider,
-				Filings:      corpFilings,
-				Latest8KText: snippet8K,
-				News:         headlines,
-				MacroNote:    companyMacro,
-			})
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "  warning: LLM analysis error for %s: %v\n", comp.Ticker, err)
-			}
-		}
-
-		score, forecast, summary := scoring.Evaluate(fin, insider, sig)
-
-		sources := make([]string, 0, len(corpFilings)+len(headlines))
-		for _, f := range corpFilings {
-			sources = append(sources, f.PrimaryDocURL)
-		}
-		for _, h := range headlines {
-			if h.URL != "" {
-				sources = append(sources, h.URL)
-			}
-		}
-
-		results = append(results, models.AnalysisResult{
-			GeneratedAt:   time.Now().UTC(),
-			Company:       comp,
-			LatestFilings: corpFilings,
-			Financials:    fin,
-			Insider:       insider,
-			Market:        marketCtx,
-			Score:         score,
-			Forecast:      forecast,
-			Summary:       summary,
-			Sources:       sources,
-		})
-
-		if priceSnap != nil && priceSnap.Price > 0 {
-			ledgerEntries = append(ledgerEntries, storage.PredictionRecord{
-				RunDate:    asOf,
-				DueDate:    dueDate,
-				Ticker:     comp.Ticker,
-				Model:      modelUsed,
-				EntryPrice: priceSnap.Price,
-				TotalScore: score.TotalScore,
-				ProbUp:     forecast.ProbUp,
-				ProbDown:   forecast.ProbDown,
-				Confidence: forecast.Confidence,
-			})
-		}
-	}
-
-	sort.Slice(results, func(i, j int) bool {
-		return results[i].Score.TotalScore > results[j].Score.TotalScore
+	res, err := agent.Run(ctx, agent.Options{
+		WatchlistPath: *watchlistPath,
+		UserAgent:     ua,
+		APIKey:        apiKey,
+		Model:         chosenModel,
+		MacroNote:     *macroNote,
+		Limit:         *limit,
+		FilingsPerCo:  *filingsPerCo,
+		Form4Days:     *form4Days,
+		NewsMax:       *newsMax,
+		LedgerPath:    *ledgerPath,
+		OutPath:       *outPath,
+	}, func(msg string) {
+		fmt.Println(msg)
 	})
+	if err != nil {
+		return err
+	}
 
-	fmt.Printf("\n=== AKCJE 4-WEEK RANKING (%s) ===\n", asOf)
+	fmt.Printf("\n=== AKCJE 4-WEEK RANKING (%s | %s) ===\n", res.AsOfDate, res.ModelUsed)
 	fmt.Printf("%-6s %-8s %-7s %-6s %-7s %-7s %-6s %-6s %-6s %-6s %-10s %-6s\n",
 		"TICKER", "PRICE", "4W_CHG", "SCORE", "PROB_UP", "PROB_DN", "FUND", "INSDR", "CAT", "SENT", "NET_F4", "CONF")
-	for _, r := range results {
+	for _, r := range res.Results {
 		priceStr, chgStr := "-", "-"
-		if ps := prices[r.Company.Ticker]; ps != nil {
+		if ps := res.Prices[r.Company.Ticker]; ps != nil {
 			priceStr = fmt.Sprintf("$%.2f", ps.Price)
 			chgStr = fmt.Sprintf("%+.1f%%", ps.Return4WPct)
 		}
@@ -292,7 +150,7 @@ func run() error {
 		)
 	}
 
-	for _, r := range results {
+	for _, r := range res.Results {
 		fmt.Printf("\n--- %s (Score %.1f | Up %.1f%% / Down %.1f%% | %s conf) ---\n",
 			r.Company.Ticker, r.Score.TotalScore, r.Forecast.ProbUp*100, r.Forecast.ProbDown*100, r.Forecast.Confidence)
 		fmt.Printf("  %s\n", r.Summary)
@@ -302,21 +160,6 @@ func run() error {
 		if len(r.Forecast.KeyRisks) > 0 {
 			fmt.Printf("  Risks:   %s\n", strings.Join(r.Forecast.KeyRisks, " | "))
 		}
-	}
-
-	if path := strings.TrimSpace(*ledgerPath); path != "" && len(ledgerEntries) > 0 {
-		n, err := storage.Upsert(path, ledgerEntries)
-		if err != nil {
-			return err
-		}
-		fmt.Printf("\nLogged %d predictions to %s (due %s)\n", n, path, dueDate)
-	}
-
-	if *outPath != "" {
-		if err := writeJSON(*outPath, results); err != nil {
-			return err
-		}
-		fmt.Printf("Saved %d company analyses to %s\n", len(results), *outPath)
 	}
 
 	return nil
@@ -338,20 +181,4 @@ func formatUSD(v float64) string {
 	default:
 		return fmt.Sprintf("%s$%.0f", sign, v)
 	}
-}
-
-func writeJSON(path string, v any) error {
-	if dir := filepath.Dir(path); dir != "." && dir != "" {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return fmt.Errorf("create output dir %q: %w", dir, err)
-		}
-	}
-	data, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal output JSON: %w", err)
-	}
-	if err := os.WriteFile(path, data, 0o644); err != nil {
-		return fmt.Errorf("write output %q: %w", path, err)
-	}
-	return nil
 }

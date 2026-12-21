@@ -29,7 +29,7 @@ type PriceSnapshot struct {
 	AsOfDate          string
 }
 
-// MarketClient fetches free macro indicators (FRED) and recent equity prices (Yahoo chart JSON).
+// MarketClient fetches free macro indicators (FRED) and equity prices (Yahoo chart JSON).
 type MarketClient struct {
 	httpClient *http.Client
 }
@@ -261,4 +261,54 @@ func (m *MarketClient) FetchPriceSnapshot(ctx context.Context, ticker string) (*
 		DistFrom3MHighPct: distHigh,
 		AsOfDate:          asOf,
 	}, nil
+}
+
+// FetchCloseOnOrAfter fetches the first valid closing price on or after targetDate (YYYY-MM-DD).
+func (m *MarketClient) FetchCloseOnOrAfter(ctx context.Context, ticker, targetDate string) (float64, string, error) {
+	start, err := time.Parse("2006-01-02", targetDate)
+	if err != nil {
+		return 0, "", fmt.Errorf("invalid target date %q: %w", targetDate, err)
+	}
+	period1 := start.UTC().Unix()
+	period2 := start.UTC().AddDate(0, 0, 10).Unix()
+
+	url := fmt.Sprintf("https://query1.finance.yahoo.com/v8/finance/chart/%s?period1=%d&period2=%d&interval=1d", ticker, period1, period2)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return 0, "", err
+	}
+	req.Header.Set("User-Agent", browserUA)
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := m.httpClient.Do(req)
+	if err != nil {
+		return 0, "", err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return 0, "", fmt.Errorf("Yahoo HTTP %d for %s", resp.StatusCode, ticker)
+	}
+
+	var parsed yahooChartResp
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxMarketBytes)).Decode(&parsed); err != nil {
+		return 0, "", err
+	}
+	if len(parsed.Chart.Result) == 0 || len(parsed.Chart.Result[0].Indicators.Quote) == 0 {
+		return 0, "", fmt.Errorf("empty chart data for %s", ticker)
+	}
+
+	res := parsed.Chart.Result[0]
+	rawCloses := res.Indicators.Quote[0].Close
+	for i, c := range rawCloses {
+		if c == nil || *c <= 0 || i >= len(res.Timestamp) {
+			continue
+		}
+		d := time.Unix(res.Timestamp[i], 0).UTC().Format("2006-01-02")
+		if d >= targetDate {
+			return *c, d, nil
+		}
+	}
+
+	return 0, "", fmt.Errorf("no closing price found for %s on/after %s", ticker, targetDate)
 }

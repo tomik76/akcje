@@ -19,9 +19,9 @@ const (
 	maxLLMRespBytes = 2 << 20
 )
 
-const systemPrompt = `You are a disciplined equity research analyst evaluating US-listed stocks for a 4-week (28-day) horizon using SEC filings and macro context.
+const systemPrompt = `You are a disciplined equity research analyst evaluating US-listed stocks for a 4-week (28-day) horizon using SEC filings, news, and macro context.
 Rules:
-- Base your assessment strictly on the provided SEC financials, Form 4 insider activity, filing items/text, and macro note.
+- Base your assessment strictly on the provided SEC financials, Form 4 insider activity, filing items/text, recent news headlines, and macro note.
 - Treat missing or stale data conservatively (keep scores near 50 when evidence is weak or ambiguous).
 - Be concise and avoid hype. Never claim certainty about short-term price moves.
 - Scores must be between 0 (very bearish) and 100 (very bullish), where 50 is neutral.`
@@ -34,6 +34,7 @@ type CompanyInput struct {
 	Insider      *models.InsiderSummary
 	Filings      []models.SECFiling
 	Latest8KText string
+	News         []models.SourceDocument
 	MacroNote    string
 }
 
@@ -274,7 +275,18 @@ func buildPrompt(in CompanyInput) string {
 		fmt.Fprintf(&b, "\nExcerpt from Most Recent 8-K:\n%s\n", in.Latest8KText)
 	}
 
-	b.WriteString("\nScore catalyst_score (near-term 4-week filing catalysts), sentiment_score (filing tone & momentum), and macro_fit_score (0-100). Provide a concise 2-3 sentence summary, up to 3 key_drivers, and up to 3 key_risks.")
+	if len(in.News) > 0 {
+		b.WriteString("\nRecent News Headlines (last 14 days):\n")
+		for _, doc := range in.News {
+			dateStr := "recent"
+			if !doc.PublishedAt.IsZero() {
+				dateStr = doc.PublishedAt.Format("2006-01-02")
+			}
+			fmt.Fprintf(&b, "- [%s | %s] %s\n", dateStr, doc.Content, doc.Title)
+		}
+	}
+
+	b.WriteString("\nScore catalyst_score (near-term 4-week filing/news catalysts), sentiment_score (filing & news tone/momentum), and macro_fit_score (0-100). Provide a concise 2-3 sentence summary, up to 3 key_drivers, and up to 3 key_risks.")
 	return b.String()
 }
 
@@ -283,7 +295,7 @@ func signalSchema() map[string]any {
 		"type": "OBJECT",
 		"properties": map[string]any{
 			"catalyst_score":  map[string]any{"type": "NUMBER", "description": "0-100 score for near-term 4-week catalysts"},
-			"sentiment_score": map[string]any{"type": "NUMBER", "description": "0-100 score for filing sentiment and operational momentum"},
+			"sentiment_score": map[string]any{"type": "NUMBER", "description": "0-100 score for filing/news sentiment and operational momentum"},
 			"macro_fit_score": map[string]any{"type": "NUMBER", "description": "0-100 score for fit with current macro environment"},
 			"summary":         map[string]any{"type": "STRING", "description": "2-3 concise sentences explaining the 4-week outlook"},
 			"key_drivers": map[string]any{

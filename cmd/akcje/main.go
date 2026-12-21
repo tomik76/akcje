@@ -15,6 +15,7 @@ import (
 	"github.com/tomik76/akcje/internal/collector"
 	"github.com/tomik76/akcje/internal/models"
 	"github.com/tomik76/akcje/internal/scoring"
+	"github.com/tomik76/akcje/internal/storage"
 	"github.com/tomik76/akcje/internal/watchlist"
 )
 
@@ -38,9 +39,46 @@ func run() error {
 	limit := flag.Int("limit", 0, "max companies to scan (0 = all)")
 	filingsPerCo := flag.Int("filings", 5, "number of recent 10-K/10-Q/8-K filings per company")
 	form4Days := flag.Int("form4-days", 60, "lookback days for Form 4 insider XML trades")
+	newsMax := flag.Int("news", 8, "max recent RSS news headlines per company (0 = disable)")
+	ledgerPath := flag.String("ledger", "data/predictions.jsonl", "JSONL prediction history file (empty = disable)")
+	gradeMode := flag.Bool("grade", false, "grade due (28-day-old) predictions in the ledger and exit")
 	outPath := flag.String("out", "", "optional path to write JSON snapshot (e.g. data/latest_analysis.json)")
 	flag.Parse()
 
+	marketClient := collector.NewMarketClient()
+	asOf := time.Now().UTC().Format("2006-01-02")
+
+	// Mode 1: grade matured 28-day predictions (no SEC/Gemini keys needed).
+	if *gradeMode {
+		if strings.TrimSpace(*ledgerPath) == "" {
+			return fmt.Errorf("-ledger path is required with -grade")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		rep, err := storage.GradeDue(ctx, *ledgerPath, asOf, marketClient.FetchCloseOnOrAfter)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("=== AKCJE 28-DAY GRADING REPORT (%s) ===\n", asOf)
+		fmt.Printf("Newly graded: %d | Total graded: %d | Pending (<28d): %d\n",
+			rep.NewlyGraded, rep.TotalGraded, rep.PendingCount)
+		if rep.TotalGraded > 0 {
+			fmt.Printf("Hit rate: %.1f%% | Avg Brier: %.4f (coin-flip = 0.2500) | Avg 28d return on UP calls: %+.2f%%\n",
+				rep.HitRatePct, rep.AvgBrier, rep.AvgReturnUpCallsPct)
+		}
+		for _, r := range rep.NewlyGradedRows {
+			mark := "MISS"
+			if (r.ProbUp >= 0.5) == r.OutcomeUp {
+				mark = "HIT"
+			}
+			fmt.Printf("  [%s] %-6s run=%s due=%s entry=$%.2f exit=$%.2f (%+.2f%%) prob_up=%.1f%% brier=%.4f\n",
+				mark, r.Ticker, r.RunDate, r.GradedDate, r.EntryPrice, r.ExitPrice, r.ReturnPct, r.ProbUp*100, r.BrierScore)
+		}
+		return nil
+	}
+
+	// Mode 2: full live research & scoring run.
 	ua := strings.TrimSpace(*userAgent)
 	if ua == "" {
 		ua = strings.TrimSpace(os.Getenv("SEC_USER_AGENT"))
@@ -58,9 +96,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	marketClient := collector.NewMarketClient()
+	newsClient := collector.NewNewsClient()
 
 	var llmClient *analyzer.Client
+	modelUsed := "quant-only"
 	if apiKey := strings.TrimSpace(os.Getenv("GEMINI_API_KEY")); apiKey != "" {
 		chosenModel := strings.TrimSpace(*model)
 		if chosenModel == "" {
@@ -70,15 +109,15 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		fmt.Printf("LLM enabled: %s\n", llmClient.Model())
+		modelUsed = llmClient.Model()
+		fmt.Printf("LLM enabled: %s\n", modelUsed)
 	} else {
 		fmt.Println("LLM disabled (GEMINI_API_KEY not set) — running quantitative mode.")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Minute)
 	defer cancel()
 
-	// Fetch live macro backdrop from FRED once per run.
 	marketCtx, mErr := marketClient.FetchMacro(ctx)
 	if mErr != nil {
 		fmt.Fprintf(os.Stderr, "warning: FRED macro error: %v\n", mErr)
@@ -96,9 +135,10 @@ func run() error {
 		fmt.Printf("Macro: %s\n", combinedMacro)
 	}
 
-	asOf := time.Now().UTC().Format("2006-01-02")
+	dueDate := time.Now().UTC().AddDate(0, 0, 28).Format("2006-01-02")
 	results := make([]models.AnalysisResult, 0, len(companies))
 	prices := make(map[string]*collector.PriceSnapshot, len(companies))
+	ledgerEntries := make([]storage.PredictionRecord, 0, len(companies))
 
 	for _, comp := range companies {
 		fmt.Printf("\nScanning %s (%s)...\n", comp.Ticker, comp.Name)
@@ -123,6 +163,17 @@ func run() error {
 		fin, finErr := edgar.FetchLatestFinancials(ctx, comp)
 		if finErr != nil {
 			fmt.Fprintf(os.Stderr, "  warning: financials error for %s: %v\n", comp.Ticker, finErr)
+		}
+
+		var headlines []models.SourceDocument
+		if *newsMax > 0 {
+			var nErr error
+			headlines, nErr = newsClient.FetchCompanyNews(ctx, comp, *newsMax)
+			if nErr != nil {
+				fmt.Fprintf(os.Stderr, "  warning: news skipped for %s: %v\n", comp.Ticker, nErr)
+			} else {
+				fmt.Printf("  news headlines loaded: %d\n", len(headlines))
+			}
 		}
 
 		priceSnap, pErr := marketClient.FetchPriceSnapshot(ctx, comp.Ticker)
@@ -160,6 +211,7 @@ func run() error {
 				Insider:      insider,
 				Filings:      corpFilings,
 				Latest8KText: snippet8K,
+				News:         headlines,
 				MacroNote:    companyMacro,
 			})
 			if err != nil {
@@ -169,9 +221,14 @@ func run() error {
 
 		score, forecast, summary := scoring.Evaluate(fin, insider, sig)
 
-		sources := make([]string, 0, len(corpFilings))
+		sources := make([]string, 0, len(corpFilings)+len(headlines))
 		for _, f := range corpFilings {
 			sources = append(sources, f.PrimaryDocURL)
+		}
+		for _, h := range headlines {
+			if h.URL != "" {
+				sources = append(sources, h.URL)
+			}
 		}
 
 		results = append(results, models.AnalysisResult{
@@ -186,6 +243,20 @@ func run() error {
 			Summary:       summary,
 			Sources:       sources,
 		})
+
+		if priceSnap != nil && priceSnap.Price > 0 {
+			ledgerEntries = append(ledgerEntries, storage.PredictionRecord{
+				RunDate:    asOf,
+				DueDate:    dueDate,
+				Ticker:     comp.Ticker,
+				Model:      modelUsed,
+				EntryPrice: priceSnap.Price,
+				TotalScore: score.TotalScore,
+				ProbUp:     forecast.ProbUp,
+				ProbDown:   forecast.ProbDown,
+				Confidence: forecast.Confidence,
+			})
+		}
 	}
 
 	sort.Slice(results, func(i, j int) bool {
@@ -233,11 +304,19 @@ func run() error {
 		}
 	}
 
+	if path := strings.TrimSpace(*ledgerPath); path != "" && len(ledgerEntries) > 0 {
+		n, err := storage.Upsert(path, ledgerEntries)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("\nLogged %d predictions to %s (due %s)\n", n, path, dueDate)
+	}
+
 	if *outPath != "" {
 		if err := writeJSON(*outPath, results); err != nil {
 			return err
 		}
-		fmt.Printf("\nSaved %d company analyses to %s\n", len(results), *outPath)
+		fmt.Printf("Saved %d company analyses to %s\n", len(results), *outPath)
 	}
 
 	return nil

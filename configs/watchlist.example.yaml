@@ -1,0 +1,84 @@
+{
+  "companies": [
+    {
+      "ticker": "NVDA",
+      "name": "NVIDIA Corp",
+      "exchange": "NASDAQ",
+      "cik": "0001045810",
+      "sector": "Semiconductors",
+      "theme": "AI compute bellwether"
+    },
+    {
+      "ticker": "AVGO",
+      "name": "Broadcom Inc.",
+      "exchange": "NASDAQ",
+      "cik": "0001730168",
+      "sector": "Semiconductors",
+      "theme": "Custom AI silicon and networking"
+    },
+    {
+      "ticker": "MU",
+      "name": "Micron Technology Inc.",
+      "exchange": "NASDAQ",
+      "cik": "0000723125",
+      "sector": "Semiconductors",
+      "theme": "AI memory (HBM)"
+    },
+    {
+      "ticker": "VRT",
+      "name": "Vertiv Holdings Co",
+      "exchange": "NYSE",
+      "cik": "0001674101",
+      "sector": "Industrials",
+      "theme": "Data-center power and thermal cooling"
+    },
+    {
+      "ticker": "VST",
+      "name": "Vistra Corp.",
+      "exchange": "NYSE",
+      "cik": "0001692819",
+      "sector": "Utilities",
+      "theme": "Power generation for AI data centers"
+    },
+    {
+      "ticker": "PLTR",
+      "name": "Palantir Technologies Inc.",
+      "exchange": "NASDAQ",
+      "cik": "0001321655",
+      "sector": "Software",
+      "theme": "Enterprise AI and defense software"
+    },
+    {
+      "ticker": "CRWD",
+      "name": "CrowdStrike Holdings, Inc.",
+      "exchange": "NASDAQ",
+      "cik": "0001535527",
+      "sector": "Cybersecurity",
+      "theme": "Cloud cybersecurity"
+    },
+    {
+      "ticker": "RKLB",
+      "name": "Rocket Lab Corp",
+      "exchange": "NASDAQ",
+      "cik": "0001819994",
+      "sector": "Aerospace",
+      "theme": "Commercial space launch and satellites"
+    },
+    {
+      "ticker": "LLY",
+      "name": "Eli Lilly & Co",
+      "exchange": "NYSE",
+      "cik": "0000059478",
+      "sector": "Healthcare",
+      "theme": "Pharma growth anchor"
+    },
+    {
+      "ticker": "HOOD",
+      "name": "Robinhood Markets, Inc.",
+      "exchange": "NASDAQ",
+      "cik": "0001783879",
+      "sector": "Fintech",
+      "theme": "Retail brokerage, rates, and crypto sensitivity"
+    }
+  ]
+}

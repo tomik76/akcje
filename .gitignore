@@ -1,0 +1,9 @@
+dist/
+bin/
+.env
+data/*
+!data/.gitkeep
+.idea/
+.vscode/
+*.log
+coverage.out

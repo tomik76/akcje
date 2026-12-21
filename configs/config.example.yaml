@@ -1,0 +1,4 @@
+# Example runtime configuration
+api_timeout_seconds: 30
+cache_dir: "./data"
+log_level: "info"

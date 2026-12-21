@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "BeforeModel": [
+      {
+        "hooks": [
+          {
+            "name": "rate-limit-throttle",
+            "type": "command",
+            "command": "sh -c 'cat >/dev/null; sleep 5; printf \"{}\"'",
+            "timeout": 15000
+          }
+        ]
+      }
+    ]
+  }
+}

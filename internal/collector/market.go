@@ -2,11 +2,13 @@ package collector
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -15,10 +17,9 @@ import (
 )
 
 const (
-	fredCSVTemplate    = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=%s"
-	yahooChartTemplate = "https://query1.finance.yahoo.com/v8/finance/chart/%s?range=3mo&interval=1d"
-	maxMarketBytes     = 5 << 20
-	browserUA          = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	fredCSVTemplate = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=%s&cosd=%s"
+	maxMarketBytes  = 5 << 20
+	browserUA       = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
 // PriceSnapshot holds recent price momentum metrics for one ticker.
@@ -29,15 +30,32 @@ type PriceSnapshot struct {
 	AsOfDate          string
 }
 
-// MarketClient fetches free macro indicators (FRED) and equity prices (Yahoo chart JSON).
+// MarketClient fetches macro indicators (FRED over HTTP/1.1 with Yahoo fallback)
+// and equity prices (Yahoo chart JSON).
 type MarketClient struct {
 	httpClient *http.Client
+	fredClient *http.Client
 }
 
-// NewMarketClient creates a market-data client with sensible timeouts.
+// NewMarketClient creates a market-data client with HTTP/1.1 forced for FRED.
 func NewMarketClient() *MarketClient {
+	fredTransport := &http.Transport{
+		ForceAttemptHTTP2: false,
+		TLSNextProto:      make(map[string]func(string, *tls.Conn) http.RoundTripper),
+	}
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		cloned := base.Clone()
+		cloned.ForceAttemptHTTP2 = false
+		cloned.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
+		fredTransport = cloned
+	}
+
 	return &MarketClient{
 		httpClient: &http.Client{Timeout: 15 * time.Second},
+		fredClient: &http.Client{
+			Timeout:   15 * time.Second,
+			Transport: fredTransport,
+		},
 	}
 }
 
@@ -46,74 +64,110 @@ type fredPoint struct {
 	Value float64
 }
 
-// FetchMacro gathers the latest SP500 4-week trend, VIX, 10Y yield, and 10Y-2Y spread from FRED.
+// FetchMacro gathers SP500 4-week trend, VIX, 10Y yield, and 10Y-2Y spread from FRED
+// (over HTTP/1.1), falling back to Yahoo Finance (^GSPC, ^VIX, ^TNX) if FRED fails.
 func (m *MarketClient) FetchMacro(ctx context.Context) (models.MarketContext, error) {
 	mc := models.MarketContext{
 		CapturedAt: time.Now().UTC(),
 	}
+	cosd := time.Now().UTC().AddDate(0, 0, -90).Format("2006-01-02")
+
 	var parts []string
 	var errs []string
+	var gotSP500, gotVIX, got10Y bool
 
-	if pts, err := m.fetchFREDSeries(ctx, "SP500"); err == nil {
+	if pts, err := m.fetchFREDSeries(ctx, "SP500", cosd); err == nil {
 		last := pts[len(pts)-1]
-		trend := "flat"
 		ret4W := 0.0
 		if len(pts) >= 22 && pts[len(pts)-22].Value > 0 {
 			ret4W = ((last.Value - pts[len(pts)-22].Value) / pts[len(pts)-22].Value) * 100.0
 		}
-		switch {
-		case ret4W > 2.0:
-			trend = fmt.Sprintf("uptrend (%+.1f%% 4W)", ret4W)
-		case ret4W < -2.0:
-			trend = fmt.Sprintf("downtrend (%+.1f%% 4W)", ret4W)
-		default:
-			trend = fmt.Sprintf("sideways (%+.1f%% 4W)", ret4W)
-		}
+		trend := formatTrend(ret4W)
 		mc.SP500Trend = trend
 		parts = append(parts, fmt.Sprintf("S&P 500: %.1f [%s, as of %s]", last.Value, trend, last.Date))
+		gotSP500 = true
 	} else {
-		errs = append(errs, "SP500: "+err.Error())
+		errs = append(errs, "FRED SP500: "+err.Error())
 	}
 
-	if pts, err := m.fetchFREDSeries(ctx, "VIXCLS"); err == nil {
+	if pts, err := m.fetchFREDSeries(ctx, "VIXCLS", cosd); err == nil {
 		last := pts[len(pts)-1]
 		mc.VIXLevel = last.Value
 		parts = append(parts, fmt.Sprintf("VIX: %.2f (as of %s)", last.Value, last.Date))
+		gotVIX = true
 	} else {
-		errs = append(errs, "VIXCLS: "+err.Error())
+		errs = append(errs, "FRED VIXCLS: "+err.Error())
 	}
 
-	if pts, err := m.fetchFREDSeries(ctx, "DGS10"); err == nil {
+	if pts, err := m.fetchFREDSeries(ctx, "DGS10", cosd); err == nil {
 		last := pts[len(pts)-1]
 		mc.TenYearYield = last.Value
 		parts = append(parts, fmt.Sprintf("10Y Yield: %.2f%% (as of %s)", last.Value, last.Date))
+		got10Y = true
 	} else {
-		errs = append(errs, "DGS10: "+err.Error())
+		errs = append(errs, "FRED DGS10: "+err.Error())
 	}
 
-	if pts, err := m.fetchFREDSeries(ctx, "T10Y2Y"); err == nil {
+	if pts, err := m.fetchFREDSeries(ctx, "T10Y2Y", cosd); err == nil {
 		last := pts[len(pts)-1]
 		parts = append(parts, fmt.Sprintf("10Y-2Y Spread: %+.2f%% (as of %s)", last.Value, last.Date))
-	} else {
-		errs = append(errs, "T10Y2Y: "+err.Error())
+	}
+
+	// Fallback to Yahoo Finance index quotes for any core macro series FRED dropped.
+	if !gotSP500 {
+		if ps, err := m.FetchPriceSnapshot(ctx, "^GSPC"); err == nil {
+			trend := formatTrend(ps.Return4WPct)
+			mc.SP500Trend = trend
+			parts = append(parts, fmt.Sprintf("S&P 500: %.1f [%s, as of %s]", ps.Price, trend, ps.AsOfDate))
+		} else {
+			errs = append(errs, "Yahoo ^GSPC: "+err.Error())
+		}
+	}
+	if !gotVIX {
+		if ps, err := m.FetchPriceSnapshot(ctx, "^VIX"); err == nil {
+			mc.VIXLevel = ps.Price
+			parts = append(parts, fmt.Sprintf("VIX: %.2f (as of %s)", ps.Price, ps.AsOfDate))
+		} else {
+			errs = append(errs, "Yahoo ^VIX: "+err.Error())
+		}
+	}
+	if !got10Y {
+		if ps, err := m.FetchPriceSnapshot(ctx, "^TNX"); err == nil {
+			mc.TenYearYield = ps.Price
+			parts = append(parts, fmt.Sprintf("10Y Yield: %.2f%% (as of %s)", ps.Price, ps.AsOfDate))
+		} else {
+			errs = append(errs, "Yahoo ^TNX: "+err.Error())
+		}
 	}
 
 	mc.MacroSummary = strings.Join(parts, " | ")
 	if len(parts) == 0 && len(errs) > 0 {
-		return mc, fmt.Errorf("all FRED series failed: %s", strings.Join(errs, "; "))
+		return mc, fmt.Errorf("all macro sources failed: %s", strings.Join(errs, "; "))
 	}
 	return mc, nil
 }
 
-func (m *MarketClient) fetchFREDSeries(ctx context.Context, seriesID string) ([]fredPoint, error) {
-	url := fmt.Sprintf(fredCSVTemplate, seriesID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+func formatTrend(ret4W float64) string {
+	switch {
+	case ret4W > 2.0:
+		return fmt.Sprintf("uptrend (%+.1f%% 4W)", ret4W)
+	case ret4W < -2.0:
+		return fmt.Sprintf("downtrend (%+.1f%% 4W)", ret4W)
+	default:
+		return fmt.Sprintf("sideways (%+.1f%% 4W)", ret4W)
+	}
+}
+
+func (m *MarketClient) fetchFREDSeries(ctx context.Context, seriesID, cosd string) ([]fredPoint, error) {
+	reqURL := fmt.Sprintf(fredCSVTemplate, seriesID, cosd)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "akcje/0.2")
+	req.Header.Set("User-Agent", browserUA)
+	req.Header.Set("Accept", "text/csv, text/plain, */*")
 
-	resp, err := m.httpClient.Do(req)
+	resp, err := m.fredClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -181,8 +235,8 @@ type yahooChartResp struct {
 // FetchPriceSnapshot fetches 3 months of daily closes to calculate 4-week return
 // and drawdown from the 3-month high.
 func (m *MarketClient) FetchPriceSnapshot(ctx context.Context, ticker string) (*PriceSnapshot, error) {
-	url := fmt.Sprintf(yahooChartTemplate, ticker)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	reqURL := fmt.Sprintf("https://query1.finance.yahoo.com/v8/finance/chart/%s?range=3mo&interval=1d", url.PathEscape(ticker))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -272,8 +326,9 @@ func (m *MarketClient) FetchCloseOnOrAfter(ctx context.Context, ticker, targetDa
 	period1 := start.UTC().Unix()
 	period2 := start.UTC().AddDate(0, 0, 10).Unix()
 
-	url := fmt.Sprintf("https://query1.finance.yahoo.com/v8/finance/chart/%s?period1=%d&period2=%d&interval=1d", ticker, period1, period2)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	reqURL := fmt.Sprintf("https://query1.finance.yahoo.com/v8/finance/chart/%s?period1=%d&period2=%d&interval=1d",
+		url.PathEscape(ticker), period1, period2)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return 0, "", err
 	}

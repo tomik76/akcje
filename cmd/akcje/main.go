@@ -11,6 +11,7 @@ import (
 	"github.com/tomik76/akcje/internal/agent"
 	"github.com/tomik76/akcje/internal/analyzer"
 	"github.com/tomik76/akcje/internal/collector"
+	"github.com/tomik76/akcje/internal/scoring"
 	"github.com/tomik76/akcje/internal/storage"
 	"github.com/tomik76/akcje/internal/web"
 )
@@ -30,14 +31,17 @@ func run() error {
 	userAgent := flag.String("user-agent", "", "SEC EDGAR User-Agent header (or set SEC_USER_AGENT env var)")
 	model := flag.String("model", "", "Gemini model ID (default: gemini-3.5-flash-lite, or GEMINI_MODEL env var)")
 	macroNote := flag.String("macro", "", "optional extra macro note appended to live FRED indicators")
+	horizonDays := flag.Int("horizon", 28, "forecast horizon in calendar days: 1, 7, 14, 28, or 56")
 	limit := flag.Int("limit", 0, "max companies to scan in CLI mode (0 = all)")
 	filingsPerCo := flag.Int("filings", 5, "number of recent 10-K/10-Q/8-K filings per company")
 	form4Days := flag.Int("form4-days", 60, "lookback days for Form 4 insider XML trades")
 	newsMax := flag.Int("news", 8, "max recent RSS news headlines per company (0 = disable)")
-	ledgerPath := flag.String("ledger", "data/predictions.jsonl", "JSONL prediction history file (empty = disable)")
-	gradeMode := flag.Bool("grade", false, "grade due (28-day-old) predictions in the ledger and exit")
-	outPath := flag.String("out", "data/latest_analysis.json", "path to save/load latest JSON snapshot")
+	predictionsDir := flag.String("ledger", "data/predictions", "directory where each prediction is saved as its own JSON file")
+	gradeMode := flag.Bool("grade", false, "grade all due prediction files in -ledger and exit")
+	outPath := flag.String("out", "data/latest_analysis.json", "path to save/load latest ranking preview JSON")
 	flag.Parse()
+
+	normDays, _, _ := scoring.NormalizeHorizon(*horizonDays)
 
 	ua := strings.TrimSpace(*userAgent)
 	if ua == "" {
@@ -55,36 +59,37 @@ func run() error {
 	// Mode 1: embedded Polish localhost Web GUI.
 	if *guiMode {
 		srv := web.NewServer(web.Config{
-			Addr:          *addr,
-			WatchlistPath: *watchlistPath,
-			LedgerPath:    *ledgerPath,
-			OutPath:       *outPath,
-			UserAgent:     ua,
-			APIKey:        apiKey,
-			DefaultModel:  chosenModel,
+			Addr:           *addr,
+			WatchlistPath:  *watchlistPath,
+			PredictionsDir: *predictionsDir,
+			OutPath:        *outPath,
+			UserAgent:      ua,
+			APIKey:         apiKey,
+			DefaultModel:   chosenModel,
+			DefaultHorizon: normDays,
 		})
 		return srv.ListenAndServe()
 	}
 
-	// Mode 2: grade matured 28-day predictions (no SEC/Gemini keys needed).
+	// Mode 2: grade all due prediction files (no SEC/Gemini keys needed).
 	if *gradeMode {
-		if strings.TrimSpace(*ledgerPath) == "" {
-			return fmt.Errorf("-ledger path is required with -grade")
+		if strings.TrimSpace(*predictionsDir) == "" {
+			return fmt.Errorf("-ledger directory is required with -grade")
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 
 		marketClient := collector.NewMarketClient()
 		asOf := time.Now().UTC().Format("2006-01-02")
-		rep, err := storage.GradeDue(ctx, *ledgerPath, asOf, marketClient.FetchCloseOnOrAfter)
+		rep, err := storage.GradeDue(ctx, *predictionsDir, asOf, marketClient.FetchCloseOnOrAfter)
 		if err != nil {
 			return err
 		}
-		fmt.Printf("=== AKCJE 28-DAY GRADING REPORT (%s) ===\n", asOf)
-		fmt.Printf("Newly graded: %d | Total graded: %d | Pending (<28d): %d\n",
+		fmt.Printf("=== AKCJE GRADING REPORT (%s | dir: %s) ===\n", asOf, *predictionsDir)
+		fmt.Printf("Newly graded: %d | Total graded: %d | Pending: %d\n",
 			rep.NewlyGraded, rep.TotalGraded, rep.PendingCount)
 		if rep.TotalGraded > 0 {
-			fmt.Printf("Hit rate: %.1f%% | Avg Brier: %.4f (coin-flip = 0.2500) | Avg 28d return on UP calls: %+.2f%%\n",
+			fmt.Printf("Hit rate: %.1f%% | Avg Brier: %.4f (coin-flip = 0.2500) | Avg return on UP calls: %+.2f%%\n",
 				rep.HitRatePct, rep.AvgBrier, rep.AvgReturnUpCallsPct)
 		}
 		for _, r := range rep.NewlyGradedRows {
@@ -92,8 +97,8 @@ func run() error {
 			if (r.ProbUp >= 0.5) == r.OutcomeUp {
 				mark = "HIT"
 			}
-			fmt.Printf("  [%s] %-6s run=%s due=%s entry=$%.2f exit=$%.2f (%+.2f%%) prob_up=%.1f%% brier=%.4f\n",
-				mark, r.Ticker, r.RunDate, r.GradedDate, r.EntryPrice, r.ExitPrice, r.ReturnPct, r.ProbUp*100, r.BrierScore)
+			fmt.Printf("  [%s] %-6s %-3s run=%s due=%s entry=$%.2f exit=$%.2f (%+.2f%%) prob_up=%.1f%% brier=%.4f (%s)\n",
+				mark, r.Ticker, r.HorizonTag, r.RunDate, r.GradedDate, r.EntryPrice, r.ExitPrice, r.ReturnPct, r.ProbUp*100, r.BrierScore, r.FileName)
 		}
 		return nil
 	}
@@ -103,17 +108,18 @@ func run() error {
 	defer cancel()
 
 	res, err := agent.Run(ctx, agent.Options{
-		WatchlistPath: *watchlistPath,
-		UserAgent:     ua,
-		APIKey:        apiKey,
-		Model:         chosenModel,
-		MacroNote:     *macroNote,
-		Limit:         *limit,
-		FilingsPerCo:  *filingsPerCo,
-		Form4Days:     *form4Days,
-		NewsMax:       *newsMax,
-		LedgerPath:    *ledgerPath,
-		OutPath:       *outPath,
+		WatchlistPath:  *watchlistPath,
+		UserAgent:      ua,
+		APIKey:         apiKey,
+		Model:          chosenModel,
+		MacroNote:      *macroNote,
+		HorizonDays:    normDays,
+		Limit:          *limit,
+		FilingsPerCo:   *filingsPerCo,
+		Form4Days:      *form4Days,
+		NewsMax:        *newsMax,
+		PredictionsDir: *predictionsDir,
+		OutPath:        *outPath,
 	}, func(msg string) {
 		fmt.Println(msg)
 	})
@@ -121,7 +127,7 @@ func run() error {
 		return err
 	}
 
-	fmt.Printf("\n=== AKCJE 4-WEEK RANKING (%s | %s) ===\n", res.AsOfDate, res.ModelUsed)
+	fmt.Printf("\n=== AKCJE RANKING (%s | %s | %s) ===\n", res.AsOfDate, res.HorizonLabel, res.ModelUsed)
 	fmt.Printf("%-6s %-8s %-7s %-6s %-7s %-7s %-6s %-6s %-6s %-6s %-10s %-6s\n",
 		"TICKER", "PRICE", "4W_CHG", "SCORE", "PROB_UP", "PROB_DN", "FUND", "INSDR", "CAT", "SENT", "NET_F4", "CONF")
 	for _, r := range res.Results {
@@ -148,18 +154,6 @@ func run() error {
 			netF4,
 			r.Forecast.Confidence,
 		)
-	}
-
-	for _, r := range res.Results {
-		fmt.Printf("\n--- %s (Score %.1f | Up %.1f%% / Down %.1f%% | %s conf) ---\n",
-			r.Company.Ticker, r.Score.TotalScore, r.Forecast.ProbUp*100, r.Forecast.ProbDown*100, r.Forecast.Confidence)
-		fmt.Printf("  %s\n", r.Summary)
-		if len(r.Forecast.KeyDrivers) > 0 {
-			fmt.Printf("  Drivers: %s\n", strings.Join(r.Forecast.KeyDrivers, " | "))
-		}
-		if len(r.Forecast.KeyRisks) > 0 {
-			fmt.Printf("  Risks:   %s\n", strings.Join(r.Forecast.KeyRisks, " | "))
-		}
 	}
 
 	return nil

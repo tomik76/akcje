@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,6 +20,8 @@ const (
 	endpointFmt     = "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent"
 	maxLLMRespBytes = 2 << 20
 )
+
+var reRetryDelay = regexp.MustCompile(`"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"`)
 
 const systemPrompt = `You are a disciplined equity research analyst evaluating US-listed stocks for the requested time horizon (from 1 day up to 8 weeks) using SEC filings, news, and macro context.
 Rules:
@@ -179,6 +183,7 @@ func (c *Client) postWithRetry(ctx context.Context, url string, body []byte) ([]
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("x-goog-api-key", c.apiKey)
 
+		wait := backoff
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
 			lastErr = fmt.Errorf("call Gemini API: %w", err)
@@ -191,12 +196,17 @@ func (c *Client) postWithRetry(ctx context.Context, url string, body []byte) ([]
 				return respBytes, nil
 			} else {
 				snippet := strings.TrimSpace(string(respBytes))
-				if len(snippet) > 400 {
-					snippet = snippet[:400]
+				if len(snippet) > 1200 {
+					snippet = snippet[:1200]
 				}
 				lastErr = fmt.Errorf("Gemini HTTP %d: %s", resp.StatusCode, snippet)
-				if !isRetryableStatus(resp.StatusCode) {
+
+				// Do not retry hard quota limits (limit: 0 or exhausted daily quota).
+				if !isRetryableStatus(resp.StatusCode) || isHardQuotaError(snippet) {
 					return nil, lastErr
+				}
+				if d := parseRetryDelay(snippet); d > 0 {
+					wait = d
 				}
 			}
 		}
@@ -204,7 +214,7 @@ func (c *Client) postWithRetry(ctx context.Context, url string, body []byte) ([]
 		if attempt == maxAttempts {
 			break
 		}
-		timer := time.NewTimer(backoff)
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -228,6 +238,25 @@ func isRetryableStatus(code int) bool {
 	default:
 		return false
 	}
+}
+
+func isHardQuotaError(body string) bool {
+	return strings.Contains(body, "limit: 0") || strings.Contains(body, "PerDay")
+}
+
+func parseRetryDelay(body string) time.Duration {
+	m := reRetryDelay.FindStringSubmatch(body)
+	if len(m) < 2 {
+		return 0
+	}
+	secs, err := strconv.ParseFloat(m[1], 64)
+	if err != nil || secs <= 0 {
+		return 0
+	}
+	if secs > 45 {
+		secs = 45
+	}
+	return time.Duration(secs*float64(time.Second)) + time.Second
 }
 
 func horizonText(days int) string {

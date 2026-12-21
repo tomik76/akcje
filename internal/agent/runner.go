@@ -125,6 +125,7 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 	results := make([]models.AnalysisResult, 0, len(companies))
 	prices := make(map[string]*collector.PriceSnapshot, len(companies))
 	predRecords := make([]storage.PredictionRecord, 0, len(companies))
+	llmOK, llmFail := 0, 0
 
 	for idx, comp := range companies {
 		if ctx.Err() != nil {
@@ -173,6 +174,7 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 		}
 
 		var sig *analyzer.Signal
+		recordModel := modelUsed
 		if llmClient != nil {
 			var snippet8K string
 			for _, f := range corpFilings {
@@ -204,8 +206,13 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 				News:         headlines,
 				MacroNote:    companyMacro,
 			})
-			if err != nil {
-				emit("  ostrzeżenie (LLM) %s: %v", comp.Ticker, err)
+			if err != nil || sig == nil {
+				llmFail++
+				recordModel = "fallback:" + modelUsed
+				emit("  ostrzeżenie (LLM fallback) %s: %v", comp.Ticker, err)
+			} else {
+				llmOK++
+				emit("  LLM OK (%s)", modelUsed)
 			}
 		}
 
@@ -247,7 +254,7 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 			DueDate:      dueDate,
 			Ticker:       comp.Ticker,
 			CompanyName:  comp.Name,
-			Model:        modelUsed,
+			Model:        recordModel,
 			EntryPrice:   entryPrice,
 			TotalScore:   score.TotalScore,
 			ProbUp:       forecast.ProbUp,
@@ -263,6 +270,14 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 	sort.Slice(results, func(i, j int) bool {
 		return results[i].Score.TotalScore > results[j].Score.TotalScore
 	})
+
+	finalModelLabel := modelUsed
+	if llmClient != nil {
+		emit("Podsumowanie LLM: AI OK %d/%d, fallback: %d", llmOK, llmOK+llmFail, llmFail)
+		if llmFail > 0 {
+			finalModelLabel = fmt.Sprintf("%s (AI OK %d/%d)", modelUsed, llmOK, llmOK+llmFail)
+		}
+	}
 
 	var savedFiles []string
 	if dir := strings.TrimSpace(opts.PredictionsDir); dir != "" && len(predRecords) > 0 {
@@ -287,7 +302,7 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 		HorizonDays:  normDays,
 		HorizonTag:   hTag,
 		HorizonLabel: hLabel,
-		ModelUsed:    modelUsed,
+		ModelUsed:    finalModelLabel,
 		Market:       marketCtx,
 		Results:      results,
 		Prices:       prices,

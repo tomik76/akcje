@@ -7,24 +7,94 @@ import (
 	"github.com/tomik76/akcje/internal/models"
 )
 
-const (
-	weightFundamentals = 0.30
-	weightInsider      = 0.15
-	weightCatalysts    = 0.25
-	weightSentiment    = 0.15
-	weightMacro        = 0.15
+// HorizonOption describes a supported forecast horizon for UI selectors.
+type HorizonOption struct {
+	Days  int    `json:"days"`
+	Tag   string `json:"tag"`
+	Label string `json:"label"`
+}
 
-	minProbUp = 0.25
-	maxProbUp = 0.75
-)
+// SupportedHorizons returns all allowed forecast timelines.
+func SupportedHorizons() []HorizonOption {
+	return []HorizonOption{
+		{Days: 1, Tag: "1d", Label: "1 dzień (1d)"},
+		{Days: 7, Tag: "1w", Label: "1 tydzień (1w)"},
+		{Days: 14, Tag: "2w", Label: "2 tygodnie (2w)"},
+		{Days: 28, Tag: "4w", Label: "4 tygodnie (4w)"},
+		{Days: 56, Tag: "8w", Label: "8 tygodni (8w)"},
+	}
+}
 
-// Evaluate computes the weighted company score (0-100), calibrated 4-week up/down
-// probability, and a short summary string.
+// NormalizeHorizon validates days against supported timelines (defaults to 28d).
+func NormalizeHorizon(days int) (normDays int, tag string, labelPL string) {
+	switch days {
+	case 1:
+		return 1, "1d", "1 dzień"
+	case 7:
+		return 7, "1w", "1 tydzień"
+	case 14:
+		return 14, "2w", "2 tygodnie"
+	case 28:
+		return 28, "4w", "4 tygodnie"
+	case 56:
+		return 56, "8w", "8 tygodni"
+	default:
+		return 28, "4w", "4 tygodnie"
+	}
+}
+
+type horizonProfile struct {
+	wFund     float64
+	wInsider  float64
+	wCat      float64
+	wSent     float64
+	wMacro    float64
+	slope     float64
+	minProbUp float64
+	maxProbUp float64
+}
+
+func profileForHorizon(days int) horizonProfile {
+	switch days {
+	case 1:
+		return horizonProfile{
+			wFund: 0.10, wInsider: 0.05, wCat: 0.35, wSent: 0.30, wMacro: 0.20,
+			slope: 0.015, minProbUp: 0.40, maxProbUp: 0.60,
+		}
+	case 7:
+		return horizonProfile{
+			wFund: 0.18, wInsider: 0.10, wCat: 0.32, wSent: 0.23, wMacro: 0.17,
+			slope: 0.022, minProbUp: 0.35, maxProbUp: 0.65,
+		}
+	case 14:
+		return horizonProfile{
+			wFund: 0.24, wInsider: 0.12, wCat: 0.28, wSent: 0.20, wMacro: 0.16,
+			slope: 0.028, minProbUp: 0.30, maxProbUp: 0.70,
+		}
+	case 56:
+		return horizonProfile{
+			wFund: 0.38, wInsider: 0.18, wCat: 0.20, wSent: 0.10, wMacro: 0.14,
+			slope: 0.040, minProbUp: 0.22, maxProbUp: 0.78,
+		}
+	default: // 28 days (4 weeks)
+		return horizonProfile{
+			wFund: 0.30, wInsider: 0.15, wCat: 0.25, wSent: 0.15, wMacro: 0.15,
+			slope: 0.035, minProbUp: 0.25, maxProbUp: 0.75,
+		}
+	}
+}
+
+// Evaluate computes the weighted company score (0-100), horizon-calibrated up/down
+// probability, and summary string.
 func Evaluate(
 	fin *models.FinancialSnapshot,
 	ins *models.InsiderSummary,
 	sig *analyzer.Signal,
+	horizonDays int,
 ) (models.ScoreBreakdown, models.Forecast4W, string) {
+	normDays, _, _ := NormalizeHorizon(horizonDays)
+	prof := profileForHorizon(normDays)
+
 	sb := models.ScoreBreakdown{
 		Fundamentals: scoreFundamentals(fin),
 		InsiderFlow:  scoreInsider(ins),
@@ -34,7 +104,7 @@ func Evaluate(
 	}
 
 	var drivers, risks []string
-	summary := "Quantitative-only or LLM fallback (catalyst, sentiment, and macro defaulted to neutral 50)."
+	summary := "Tryb ilościowy lub fallback LLM (katalizatory, sentyment i makro ustawione neutralnie na 50)."
 
 	if sig != nil {
 		sb.Catalysts = clamp(sig.CatalystScore, 0, 100)
@@ -45,11 +115,11 @@ func Evaluate(
 		summary = sig.Summary
 	}
 
-	total := sb.Fundamentals*weightFundamentals +
-		sb.InsiderFlow*weightInsider +
-		sb.Catalysts*weightCatalysts +
-		sb.Sentiment*weightSentiment +
-		sb.MacroFit*weightMacro
+	total := sb.Fundamentals*prof.wFund +
+		sb.InsiderFlow*prof.wInsider +
+		sb.Catalysts*prof.wCat +
+		sb.Sentiment*prof.wSent +
+		sb.MacroFit*prof.wMacro
 	sb.TotalScore = round1(clamp(total, 0, 100))
 	sb.Fundamentals = round1(sb.Fundamentals)
 	sb.InsiderFlow = round1(sb.InsiderFlow)
@@ -57,9 +127,8 @@ func Evaluate(
 	sb.Sentiment = round1(sb.Sentiment)
 	sb.MacroFit = round1(sb.MacroFit)
 
-	// Milder logistic slope (0.035) prevents high-growth watchlists from pinning at 75%.
-	rawProbUp := 1.0 / (1.0 + math.Exp(-0.035*(sb.TotalScore-50.0)))
-	probUp := math.Round(clamp(rawProbUp, minProbUp, maxProbUp)*1000) / 1000
+	rawProbUp := 1.0 / (1.0 + math.Exp(-prof.slope*(sb.TotalScore-50.0)))
+	probUp := math.Round(clamp(rawProbUp, prof.minProbUp, prof.maxProbUp)*1000) / 1000
 	probDown := math.Round((1.0-probUp)*1000) / 1000
 
 	coverage := 0
@@ -81,7 +150,7 @@ func Evaluate(
 	}
 
 	fc := models.Forecast4W{
-		HorizonDays: 28,
+		HorizonDays: normDays,
 		ProbUp:      probUp,
 		ProbDown:    probDown,
 		Confidence:  confidence,
@@ -92,8 +161,6 @@ func Evaluate(
 	return sb, fc, summary
 }
 
-// scoreFundamentals uses smooth tanh curves centered on healthy baselines
-// (10% YoY growth, 12% operating margin) so elite issuers separate cleanly below 100.
 func scoreFundamentals(fin *models.FinancialSnapshot) float64 {
 	if fin == nil {
 		return 50.0
@@ -107,12 +174,9 @@ func scoreFundamentals(fin *models.FinancialSnapshot) float64 {
 	} else if fin.CashAndEquiv > 0 && fin.LongTermDebt > fin.CashAndEquiv*4.0 {
 		score -= 5.0
 	}
-
 	return clamp(score, 0, 100)
 }
 
-// scoreInsider treats open-market buys much more strongly than routine executive sales
-// (which are frequently pre-scheduled 10b5-1 diversification plans).
 func scoreInsider(ins *models.InsiderSummary) float64 {
 	if ins == nil || (ins.BuysCount == 0 && ins.SellsCount == 0) {
 		return 50.0
@@ -135,7 +199,6 @@ func scoreInsider(ins *models.InsiderSummary) float64 {
 	if ins.BuysCount == 0 && ins.DistinctSellers >= 3 {
 		score -= 4.0
 	}
-
 	return clamp(score, 0, 100)
 }
 

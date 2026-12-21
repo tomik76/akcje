@@ -16,7 +16,6 @@
       --accent-h: #2563eb;
       --green: #22c55e;
       --red: #ef4444;
-      --amber: #f59e0b;
     }
     * { box-sizing: border-box; }
     body {
@@ -26,7 +25,7 @@
       color: var(--text);
       line-height: 1.45;
     }
-    .wrap { max-width: 1260px; margin: 0 auto; padding: 18px 20px 40px; }
+    .wrap { max-width: 1280px; margin: 0 auto; padding: 18px 20px 40px; }
     header {
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
       gap: 12px; margin-bottom: 16px;
@@ -45,8 +44,8 @@
       background: var(--card); border: 1px solid var(--border);
       border-radius: 12px; padding: 14px 16px; margin-bottom: 14px;
     }
-    .controls { display: grid; grid-template-columns: 2fr 2fr repeat(3, 88px); gap: 10px; align-items: end; }
-    @media (max-width: 960px) { .controls { grid-template-columns: 1fr 1fr; } }
+    .controls { display: grid; grid-template-columns: 1.8fr 150px 1.6fr repeat(3, 84px); gap: 10px; align-items: end; }
+    @media (max-width: 1040px) { .controls { grid-template-columns: 1fr 1fr; } }
     label { display: block; font-size: 11px; color: var(--muted); margin-bottom: 4px; text-transform: uppercase; letter-spacing: .4px; }
     input, select {
       width: 100%; background: var(--card2); color: var(--text);
@@ -81,7 +80,7 @@
     .section.active { display: block; }
     .table-wrap { overflow-x: auto; }
     table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { padding: 10px 10px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }
+    th, td { padding: 10px 9px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }
     th { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .4px; }
     tbody tr.clickable { cursor: pointer; }
     tbody tr.clickable:hover { background: #1b2431; }
@@ -90,9 +89,10 @@
     .pill.high { background: #102619; color: #86efac; border: 1px solid #1f5c37; }
     .pill.medium { background: #261d0c; color: #fcd34d; border: 1px solid #6b4e16; }
     .pill.low { background: #2a1414; color: #fca5a5; border: 1px solid #5f2121; }
-    .bar-bg { width: 92px; height: 8px; border-radius: 99px; background: #263142; overflow: hidden; display: inline-block; vertical-align: middle; margin-right: 6px; }
+    .pill.tag { background: #182334; color: #93c5fd; border: 1px solid #2b456e; }
+    .bar-bg { width: 86px; height: 8px; border-radius: 99px; background: #263142; overflow: hidden; display: inline-block; vertical-align: middle; margin-right: 6px; }
     .bar-fill { height: 100%; background: var(--accent); }
-    .prob-bar { width: 110px; height: 10px; border-radius: 99px; overflow: hidden; display: flex; background: var(--red); margin-top: 3px; }
+    .prob-bar { width: 104px; height: 10px; border-radius: 99px; overflow: hidden; display: flex; background: var(--red); margin-top: 3px; }
     .prob-up { height: 100%; background: var(--green); }
     .pos { color: #86efac; }
     .neg { color: #fca5a5; }
@@ -106,11 +106,14 @@
     .subcard a:hover { text-decoration: underline; }
     .add-grid { display: grid; grid-template-columns: 110px 1.6fr 110px 130px 1fr 1.2fr auto; gap: 8px; align-items: end; }
     @media (max-width: 1040px) { .add-grid { grid-template-columns: 1fr 1fr; } }
+    .filter-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; margin-bottom: 12px; }
+    .filter-row > div { min-width: 150px; }
     .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-bottom: 14px; }
     .stat { background: var(--card2); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
     .stat .k { font-size: 11px; color: var(--muted); text-transform: uppercase; }
     .stat .v { font-size: 22px; font-weight: 700; margin-top: 4px; }
     .muted { color: var(--muted); font-size: 12px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
     .disclaimer { text-align: center; color: var(--muted); font-size: 11px; margin-top: 24px; }
   </style>
 </head>
@@ -132,19 +135,29 @@
         <label for="modelSelect">Model Gemini</label>
         <div class="model-row">
           <select id="modelSelect"></select>
-          <button type="button" id="refreshModelsBtn" title="Pobierz aktualną listę z Google Gemini API">Odśwież z API</button>
+          <button type="button" id="refreshModelsBtn" title="Pobierz aktualną listę z Google Gemini API">Odśwież</button>
         </div>
       </div>
       <div>
-        <label for="macroNote">Dodatkowa notatka makro (opcjonalnie)</label>
-        <input id="macroNote" type="text" placeholder="np. posiedzenie Fed w tym tygodniu, sezon wyników">
+        <label for="horizonSelect">Horyzont prognozy</label>
+        <select id="horizonSelect">
+          <option value="1">1 dzień (1d)</option>
+          <option value="7">1 tydzień (1w)</option>
+          <option value="14">2 tygodnie (2w)</option>
+          <option value="28" selected>4 tygodnie (4w)</option>
+          <option value="56">8 tygodni (8w)</option>
+        </select>
+      </div>
+      <div>
+        <label for="macroNote">Dodatkowa notatka makro (opcj.)</label>
+        <input id="macroNote" type="text" placeholder="np. posiedzenie Fed, sezon wyników">
       </div>
       <div>
         <label for="filingsInput">Filingi</label>
         <input id="filingsInput" type="number" min="1" max="20" value="5">
       </div>
       <div>
-        <label for="form4Input">Form 4 (dni)</label>
+        <label for="form4Input">Form 4 (d)</label>
         <input id="form4Input" type="number" min="7" max="180" value="60">
       </div>
       <div>
@@ -154,7 +167,7 @@
     </div>
     <div class="row-actions">
       <button type="button" class="primary" id="runBtn">▶ Uruchom analizę</button>
-      <button type="button" id="gradeBtn">✓ Oceń prognozy (28 dni)</button>
+      <button type="button" id="gradeBtn">✓ Oceń zaległe prognozy</button>
       <button type="button" id="toggleLogsBtn">Pokaż/ukryj logi</button>
       <span class="muted" id="runInfo"></span>
     </div>
@@ -167,9 +180,9 @@
   </div>
 
   <div class="tabs">
-    <div class="tab active" data-tab="ranking">Ranking (4 tyg.)</div>
+    <div class="tab active" data-tab="ranking">Ranking (bieżący)</div>
     <div class="tab" data-tab="watchlist">Spółki (Watchlist)</div>
-    <div class="tab" data-tab="history">Historia i skuteczność (28 dni)</div>
+    <div class="tab" data-tab="history">Historia plików prognoz</div>
   </div>
 
   <section id="tab-ranking" class="section active">
@@ -257,13 +270,37 @@
   </section>
 
   <section id="tab-history" class="section">
-    <div class="stats" id="historyStats"></div>
+    <div class="panel">
+      <div class="filter-row">
+        <div>
+          <label for="filterHorizon">Filtr horyzontu</label>
+          <select id="filterHorizon">
+            <option value="">Wszystkie</option>
+            <option value="1">1 dzień (1d)</option>
+            <option value="7">1 tydzień (1w)</option>
+            <option value="14">2 tygodnie (2w)</option>
+            <option value="28">4 tygodnie (4w)</option>
+            <option value="56">8 tygodni (8w)</option>
+          </select>
+        </div>
+        <div>
+          <label for="filterTicker">Filtr spółki (ticker)</label>
+          <input id="filterTicker" placeholder="np. NVDA">
+        </div>
+        <div style="flex:1;text-align:right;">
+          <span class="muted" id="dirInfo"></span>
+        </div>
+      </div>
+      <div class="stats" id="historyStats"></div>
+    </div>
+
     <div class="panel table-wrap">
       <table>
         <thead>
           <tr>
             <th>Data</th>
-            <th>Termin (28d)</th>
+            <th>Horyzont</th>
+            <th>Termin</th>
             <th>Ticker</th>
             <th>Model</th>
             <th>Wejście</th>
@@ -272,13 +309,16 @@
             <th>Wyjście</th>
             <th>Zwrot</th>
             <th>Brier</th>
+            <th>Plik</th>
           </tr>
         </thead>
         <tbody id="historyBody">
-          <tr><td colspan="10" class="muted">Brak zapisanych prognoz.</td></tr>
+          <tr><td colspan="12" class="muted">Brak zapisanych plików prognoz.</td></tr>
         </tbody>
       </table>
     </div>
+
+    <div id="predDetailCard" class="panel" style="display:none;"></div>
   </section>
 
   <div class="disclaimer">
@@ -290,9 +330,12 @@
 const state = {
   data: null,
   selectedTicker: null,
+  allRecords: [],
+  selectedFile: null,
   pollTimer: null,
   lastSeq: -1,
   modelsLoaded: false,
+  horizonLoaded: false,
   logsForced: false
 };
 
@@ -323,6 +366,14 @@ function confLabel(c) {
   return 'niska';
 }
 
+function horizonTag(days) {
+  if (days === 1) return '1d';
+  if (days === 7) return '1w';
+  if (days === 14) return '2w';
+  if (days === 56) return '8w';
+  return '4w';
+}
+
 function showNotice(msg, kind = '') {
   const el = document.getElementById('notice');
   if (!msg) { el.style.display = 'none'; return; }
@@ -344,11 +395,19 @@ function populateModels(models, preferred) {
   try { saved = localStorage.getItem('akcje_model') || ''; } catch {}
   const prev = sel.value || saved || preferred || 'gemini-3.5-flash-lite';
   sel.innerHTML = models.map(m => `<option value="${esc(m.id)}">${esc(m.label || m.id)}</option>`).join('');
-  if (models.some(m => m.id === prev)) {
-    sel.value = prev;
-  } else if (preferred && models.some(m => m.id === preferred)) {
-    sel.value = preferred;
+  if (models.some(m => m.id === prev)) sel.value = prev;
+  else if (preferred && models.some(m => m.id === preferred)) sel.value = preferred;
+}
+
+function populateHorizons(horizons, defDays) {
+  const sel = document.getElementById('horizonSelect');
+  if (horizons && horizons.length) {
+    sel.innerHTML = horizons.map(h => `<option value="${esc(h.days)}">${esc(h.label)}</option>`).join('');
   }
+  let saved = '';
+  try { saved = localStorage.getItem('akcje_horizon') || ''; } catch {}
+  const target = saved || String(defDays || 28);
+  if ([...sel.options].some(o => o.value === target)) sel.value = target;
 }
 
 function renderBadges(d) {
@@ -375,9 +434,7 @@ function renderLogs(logs, running) {
     box.textContent = logs.join('\n');
     box.scrollTop = box.scrollHeight;
   }
-  if (running || state.logsForced) {
-    panel.style.display = 'block';
-  }
+  if (running || state.logsForced) panel.style.display = 'block';
 }
 
 function renderRanking(d) {
@@ -386,7 +443,7 @@ function renderRanking(d) {
   const prices = d.prices || {};
   const chgs = d.changes_4w || {};
   document.getElementById('runInfo').textContent = results.length
-    ? `Ostatni model: ${d.model_used || '-'} | Spółek: ${results.length}`
+    ? `Ostatni bieg: ${d.model_used || '-'} | Horyzont: ${d.horizon_label || '4 tygodnie'} | Spółek: ${results.length}`
     : '';
 
   if (!results.length) {
@@ -472,7 +529,7 @@ function renderDetail(r) {
 
   card.innerHTML = `
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
-      <h2 style="margin:0;font-size:19px;">${esc(r.company.ticker)} — ${esc(r.company.name)}</h2>
+      <h2 style="margin:0;font-size:19px;">${esc(r.company.ticker)} — ${esc(r.company.name)} <span class="pill tag">${esc(horizonTag(r.forecast.horizon_days))}</span></h2>
       <span class="muted">${esc(r.company.exchange)} | ${esc(r.company.sector)} | CIK ${esc(r.company.cik)}</span>
     </div>
     <p style="margin:10px 0 6px;font-size:14px;">${esc(r.summary || '')}</p>
@@ -524,47 +581,121 @@ function renderWatchlist(list) {
   });
 }
 
-function renderLedger(payload) {
-  const st = payload.stats || {};
-  const brier = st.total_graded > 0 ? Number(st.avg_brier).toFixed(4) : '—';
-  const hit = st.total_graded > 0 ? `${Number(st.hit_rate_pct).toFixed(1)}%` : '—';
-  const retUp = st.total_graded > 0 ? `${st.avg_return_up_call_pct >= 0 ? '+' : ''}${Number(st.avg_return_up_call_pct).toFixed(2)}%` : '—';
+function computeStats(recs) {
+  let graded = 0, pending = 0, hits = 0, upCalls = 0, sumBrier = 0, sumUpRet = 0;
+  for (const r of recs) {
+    if (!r.graded) { pending++; continue; }
+    graded++;
+    sumBrier += Number(r.brier_score || 0);
+    const predUp = Number(r.prob_up) >= 0.5;
+    if (predUp === Boolean(r.outcome_up)) hits++;
+    if (predUp) { upCalls++; sumUpRet += Number(r.return_pct || 0); }
+  }
+  return {
+    total_files: recs.length,
+    total_graded: graded,
+    pending_count: pending,
+    hit_rate_pct: graded ? (hits / graded) * 100 : 0,
+    avg_brier: graded ? sumBrier / graded : 0,
+    avg_up_ret: upCalls ? sumUpRet / upCalls : 0
+  };
+}
+
+function renderLedgerView() {
+  const fH = document.getElementById('filterHorizon').value;
+  const fT = document.getElementById('filterTicker').value.trim().toUpperCase();
+
+  const filtered = state.allRecords.filter(r => {
+    if (fH && String(r.horizon_days || 28) !== fH) return false;
+    if (fT && !String(r.ticker || '').toUpperCase().includes(fT)) return false;
+    return true;
+  });
+
+  const st = computeStats(filtered);
+  const brier = st.total_graded > 0 ? st.avg_brier.toFixed(4) : '—';
+  const hit = st.total_graded > 0 ? `${st.hit_rate_pct.toFixed(1)}%` : '—';
+  const retUp = st.total_graded > 0 ? `${st.avg_up_ret >= 0 ? '+' : ''}${st.avg_up_ret.toFixed(2)}%` : '—';
 
   document.getElementById('historyStats').innerHTML = `
-    <div class="stat"><div class="k">Ocenione (≥28d)</div><div class="v">${esc(st.total_graded ?? 0)}</div></div>
-    <div class="stat"><div class="k">Oczekujące (&lt;28d)</div><div class="v">${esc(st.pending_count ?? 0)}</div></div>
+    <div class="stat"><div class="k">Pliki prognoz</div><div class="v">${esc(st.total_files)}</div></div>
+    <div class="stat"><div class="k">Ocenione</div><div class="v">${esc(st.total_graded)}</div></div>
+    <div class="stat"><div class="k">Oczekujące</div><div class="v">${esc(st.pending_count)}</div></div>
     <div class="stat"><div class="k">Trafność</div><div class="v">${esc(hit)}</div></div>
-    <div class="stat"><div class="k">Śr. Brier (rzut monetą: 0.2500)</div><div class="v">${esc(brier)}</div></div>
+    <div class="stat"><div class="k">Śr. Brier (moneta: 0.2500)</div><div class="v">${esc(brier)}</div></div>
     <div class="stat"><div class="k">Śr. zwrot (sygnał ↑)</div><div class="v">${esc(retUp)}</div></div>
   `;
 
-  const recs = (payload.records || []).slice().reverse();
   const body = document.getElementById('historyBody');
-  if (!recs.length) {
-    body.innerHTML = '<tr><td colspan="10" class="muted">Brak zapisanych prognoz. Uruchom analizę.</td></tr>';
+  if (!filtered.length) {
+    body.innerHTML = '<tr><td colspan="12" class="muted">Brak plików prognoz spełniających filtr.</td></tr>';
+    document.getElementById('predDetailCard').style.display = 'none';
     return;
   }
-  body.innerHTML = recs.map(r => {
+
+  body.innerHTML = filtered.map(r => {
+    const tag = r.horizon_tag || horizonTag(r.horizon_days || 28);
     const status = r.graded
       ? ((r.prob_up >= 0.5) === r.outcome_up ? '<span class="pill high">TRAFIONA</span>' : '<span class="pill low">NIETRAFIONA</span>')
       : '<span class="pill medium">OCZEKUJE</span>';
+    const entryStr = r.entry_price > 0 ? `$${Number(r.entry_price).toFixed(2)}` : '—';
     const exitStr = r.graded ? `$${Number(r.exit_price).toFixed(2)}` : '—';
     const retStr = r.graded ? `${r.return_pct >= 0 ? '+' : ''}${Number(r.return_pct).toFixed(2)}%` : '—';
     const retCls = r.graded ? (r.return_pct > 0 ? 'pos' : 'neg') : '';
     const brierStr = r.graded ? Number(r.brier_score).toFixed(4) : '—';
-    return `<tr>
+    const selCls = r.file_name === state.selectedFile ? 'selected' : '';
+    return `<tr class="clickable ${selCls}" data-file="${esc(r.file_name)}">
       <td>${esc(r.run_date)}</td>
+      <td><span class="pill tag">${esc(tag)}</span></td>
       <td>${esc(r.due_date)}</td>
       <td><strong>${esc(r.ticker)}</strong></td>
       <td class="muted">${esc(r.model)}</td>
-      <td>$${Number(r.entry_price).toFixed(2)}</td>
+      <td>${esc(entryStr)}</td>
       <td>${(Number(r.prob_up)*100).toFixed(1)}%</td>
       <td>${status}</td>
       <td>${esc(exitStr)}</td>
       <td class="${retCls}">${esc(retStr)}</td>
       <td>${esc(brierStr)}</td>
+      <td class="mono muted">${esc(r.file_name)}</td>
     </tr>`;
   }).join('');
+
+  body.querySelectorAll('tr.clickable').forEach(tr => {
+    tr.addEventListener('click', async () => {
+      state.selectedFile = tr.dataset.file;
+      renderLedgerView();
+      try {
+        const rec = await api('/api/prediction?file=' + encodeURIComponent(state.selectedFile));
+        renderPredDetail(rec);
+      } catch (e) {
+        showNotice(e.message, 'err');
+      }
+    });
+  });
+}
+
+function renderPredDetail(r) {
+  const card = document.getElementById('predDetailCard');
+  const drivers = (r.key_drivers || []).map(x => `<li>${esc(x)}</li>`).join('') || '<li class="muted">Brak</li>';
+  const risks = (r.key_risks || []).map(x => `<li>${esc(x)}</li>`).join('') || '<li class="muted">Brak</li>';
+  const links = (r.sources || []).slice(0, 12).map((u, i) => {
+    const s = safeURL(u);
+    return s ? `<li><a href="${esc(s)}" target="_blank" rel="noopener noreferrer">Źródło #${i + 1} (${esc(s.replace(/^https?:\/\//,'').slice(0,60))}...)</a></li>` : '';
+  }).filter(Boolean).join('') || '<li class="muted">Brak linków</li>';
+
+  card.innerHTML = `
+    <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+      <h2 style="margin:0;font-size:18px;">${esc(r.ticker)} — ${esc(r.horizon_label || horizonTag(r.horizon_days))} <span class="pill tag">${esc(r.run_date)} → ${esc(r.due_date)}</span></h2>
+      <span class="mono muted">${esc(r.file_name)}</span>
+    </div>
+    <p style="margin:10px 0 6px;font-size:14px;">${esc(r.summary || 'Brak zapisanego opisu.')}</p>
+    <div class="muted">Wynik: <strong>${Number(r.total_score || 0).toFixed(1)}</strong> | Szansa ↑: <strong>${(Number(r.prob_up)*100).toFixed(1)}%</strong> | Model: ${esc(r.model)} | Pewność: ${esc(confLabel(r.confidence))}</div>
+    <div class="detail-grid">
+      <div class="subcard"><h3>Czynniki wzrostu</h3><ul>${drivers}</ul></div>
+      <div class="subcard"><h3>Ryzyka</h3><ul>${risks}</ul></div>
+      <div class="subcard" style="grid-column:1 / -1;"><h3>Źródła</h3><ul>${links}</ul></div>
+    </div>
+  `;
+  card.style.display = 'block';
 }
 
 function setRunningUI(running) {
@@ -586,7 +717,7 @@ function startPolling() {
         if (st.last_error) {
           showNotice('Błąd analizy: ' + st.last_error, 'err');
         } else if (st.run_seq !== state.lastSeq) {
-          showNotice('Analiza zakończona — zaktualizowano ranking i historię.', 'ok');
+          showNotice('Analiza zakończona — zapisano osobne pliki prognoz.', 'ok');
         }
         state.lastSeq = st.run_seq;
         await loadState();
@@ -604,6 +735,11 @@ async function loadState() {
     populateModels(d.models || [], d.default_model);
     state.modelsLoaded = true;
   }
+  if (!state.horizonLoaded) {
+    populateHorizons(d.horizons || [], d.default_horizon);
+    state.horizonLoaded = true;
+  }
+  document.getElementById('dirInfo').textContent = `Folder: ${d.predictions_dir || 'data/predictions'}`;
   renderBadges(d);
   renderMacro(d.market);
   renderRanking(d);
@@ -615,7 +751,8 @@ async function loadState() {
 
 async function loadLedger() {
   const payload = await api('/api/ledger');
-  renderLedger(payload);
+  state.allRecords = payload.records || [];
+  renderLedgerView();
 }
 
 document.querySelectorAll('.tab').forEach(tab => {
@@ -630,6 +767,11 @@ document.querySelectorAll('.tab').forEach(tab => {
 document.getElementById('modelSelect').addEventListener('change', e => {
   try { localStorage.setItem('akcje_model', e.target.value); } catch {}
 });
+document.getElementById('horizonSelect').addEventListener('change', e => {
+  try { localStorage.setItem('akcje_horizon', e.target.value); } catch {}
+});
+document.getElementById('filterHorizon').addEventListener('change', renderLedgerView);
+document.getElementById('filterTicker').addEventListener('input', renderLedgerView);
 
 document.getElementById('toggleLogsBtn').addEventListener('click', () => {
   state.logsForced = !state.logsForced;
@@ -660,6 +802,7 @@ document.getElementById('runBtn').addEventListener('click', async () => {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({
         model: document.getElementById('modelSelect').value,
+        horizon_days: parseInt(document.getElementById('horizonSelect').value, 10) || 28,
         macro_note: document.getElementById('macroNote').value.trim(),
         filings: parseInt(document.getElementById('filingsInput').value, 10) || 5,
         form4_days: parseInt(document.getElementById('form4Input').value, 10) || 60,
@@ -678,7 +821,8 @@ document.getElementById('gradeBtn').addEventListener('click', async () => {
   btn.disabled = true;
   try {
     const res = await api('/api/grade', {method: 'POST'});
-    renderLedger(res);
+    state.allRecords = res.records || [];
+    renderLedgerView();
     document.querySelector('.tab[data-tab="history"]').click();
     showNotice(`Nowo ocenione: ${res.report.NewlyGraded} | Łącznie ocenione: ${res.report.TotalGraded} | Oczekujące: ${res.report.PendingCount}`, 'ok');
   } catch (e) {

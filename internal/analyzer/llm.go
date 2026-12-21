@@ -19,17 +19,19 @@ const (
 	maxLLMRespBytes = 2 << 20
 )
 
-const systemPrompt = `You are a disciplined equity research analyst evaluating US-listed stocks for a 4-week (28-day) horizon using SEC filings, news, and macro context.
+const systemPrompt = `You are a disciplined equity research analyst evaluating US-listed stocks for the requested time horizon (from 1 day up to 8 weeks) using SEC filings, news, and macro context.
 Rules:
 - Base your assessment strictly on the provided SEC financials, Form 4 insider activity, filing items/text, recent news headlines, and macro note.
+- Calibrate your reasoning to the requested horizon (short horizons emphasize immediate catalysts, news momentum, and macro; longer horizons emphasize earnings/fundamentals and filings).
 - Treat missing or stale data conservatively (keep scores near 50 when evidence is weak or ambiguous).
-- Be concise and avoid hype. Never claim certainty about short-term price moves.
+- Be concise and avoid hype. Never claim certainty about price moves.
 - Scores must be between 0 (very bearish) and 100 (very bullish), where 50 is neutral.`
 
 // CompanyInput bundles all data passed to the LLM for one issuer.
 type CompanyInput struct {
 	Company      models.Company
 	AsOfDate     string
+	HorizonDays  int
 	Financials   *models.FinancialSnapshot
 	Insider      *models.InsiderSummary
 	Filings      []models.SECFiling
@@ -111,7 +113,7 @@ type geminiResponse struct {
 	} `json:"error,omitempty"`
 }
 
-// AnalyzeCompany requests structured 4-week qualitative signals from Gemini.
+// AnalyzeCompany requests structured qualitative signals from Gemini.
 func (c *Client) AnalyzeCompany(ctx context.Context, in CompanyInput) (*Signal, error) {
 	reqPayload := geminiRequest{
 		SystemInstruction: &geminiContent{
@@ -228,9 +230,27 @@ func isRetryableStatus(code int) bool {
 	}
 }
 
+func horizonText(days int) string {
+	switch days {
+	case 1:
+		return "1-day (next trading session)"
+	case 7:
+		return "1-week (7 calendar days)"
+	case 14:
+		return "2-week (14 calendar days)"
+	case 56:
+		return "8-week (56 calendar days)"
+	default:
+		return "4-week (28 calendar days)"
+	}
+}
+
 func buildPrompt(in CompanyInput) string {
+	hText := horizonText(in.HorizonDays)
+
 	var b strings.Builder
 	fmt.Fprintf(&b, "Analysis Date: %s\n", in.AsOfDate)
+	fmt.Fprintf(&b, "Target Forecast Horizon: %s\n", hText)
 	fmt.Fprintf(&b, "Company: %s (%s | %s) | Sector: %s | Theme: %s\n",
 		in.Company.Name, in.Company.Ticker, in.Company.Exchange, in.Company.Sector, in.Company.Theme)
 
@@ -286,7 +306,7 @@ func buildPrompt(in CompanyInput) string {
 		}
 	}
 
-	b.WriteString("\nScore catalyst_score (near-term 4-week filing/news catalysts), sentiment_score (filing & news tone/momentum), and macro_fit_score (0-100). Provide a concise 2-3 sentence summary, up to 3 key_drivers, and up to 3 key_risks.")
+	fmt.Fprintf(&b, "\nScore catalyst_score (near-term catalysts relevant to %s), sentiment_score (filing/news tone & momentum), and macro_fit_score (0-100). Provide a concise 2-3 sentence summary focused on the %s outlook, up to 3 key_drivers, and up to 3 key_risks.", hText, hText)
 	return b.String()
 }
 
@@ -294,10 +314,10 @@ func signalSchema() map[string]any {
 	return map[string]any{
 		"type": "OBJECT",
 		"properties": map[string]any{
-			"catalyst_score":  map[string]any{"type": "NUMBER", "description": "0-100 score for near-term 4-week catalysts"},
-			"sentiment_score": map[string]any{"type": "NUMBER", "description": "0-100 score for filing/news sentiment and operational momentum"},
+			"catalyst_score":  map[string]any{"type": "NUMBER", "description": "0-100 score for catalysts relevant to target horizon"},
+			"sentiment_score": map[string]any{"type": "NUMBER", "description": "0-100 score for filing/news sentiment and momentum"},
 			"macro_fit_score": map[string]any{"type": "NUMBER", "description": "0-100 score for fit with current macro environment"},
-			"summary":         map[string]any{"type": "STRING", "description": "2-3 concise sentences explaining the 4-week outlook"},
+			"summary":         map[string]any{"type": "STRING", "description": "2-3 concise sentences explaining the outlook"},
 			"key_drivers": map[string]any{
 				"type":  "ARRAY",
 				"items": map[string]any{"type": "STRING"},

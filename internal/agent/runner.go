@@ -25,31 +25,35 @@ var (
 
 // Options configures a single analysis run.
 type Options struct {
-	WatchlistPath string
-	UserAgent     string
-	APIKey        string
-	Model         string
-	MacroNote     string
-	Limit         int
-	FilingsPerCo  int
-	Form4Days     int
-	NewsMax       int
-	LedgerPath    string
-	OutPath       string
+	WatchlistPath  string
+	UserAgent      string
+	APIKey         string
+	Model          string
+	MacroNote      string
+	HorizonDays    int
+	Limit          int
+	FilingsPerCo   int
+	Form4Days      int
+	NewsMax        int
+	PredictionsDir string
+	OutPath        string
 }
 
 // RunResult holds the completed outputs of an analysis run.
 type RunResult struct {
-	AsOfDate    string
-	DueDate     string
-	ModelUsed   string
-	Market      models.MarketContext
-	Results     []models.AnalysisResult
-	Prices      map[string]*collector.PriceSnapshot
-	LoggedCount int
+	AsOfDate     string
+	DueDate      string
+	HorizonDays  int
+	HorizonTag   string
+	HorizonLabel string
+	ModelUsed    string
+	Market       models.MarketContext
+	Results      []models.AnalysisResult
+	Prices       map[string]*collector.PriceSnapshot
+	SavedFiles   []string
 }
 
-// Run executes the full SEC + Form 4 + macro + news + LLM + scoring + ledger pipeline.
+// Run executes the full SEC + Form 4 + macro + news + LLM + scoring + separate-file save pipeline.
 func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, error) {
 	emit := func(format string, args ...any) {
 		if logFn != nil {
@@ -57,6 +61,7 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 		}
 	}
 
+	normDays, hTag, hLabel := scoring.NormalizeHorizon(opts.HorizonDays)
 	if opts.FilingsPerCo <= 0 {
 		opts.FilingsPerCo = 5
 	}
@@ -90,9 +95,9 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 			return nil, err
 		}
 		modelUsed = llmClient.Model()
-		emit("LLM aktywny: %s", modelUsed)
+		emit("LLM aktywny: %s | Horyzont: %s (%s)", modelUsed, hLabel, hTag)
 	} else {
-		emit("LLM wyłączony (brak GEMINI_API_KEY) — tryb ilościowy.")
+		emit("LLM wyłączony (brak GEMINI_API_KEY) — tryb ilościowy | Horyzont: %s (%s)", hLabel, hTag)
 	}
 
 	marketCtx, mErr := marketClient.FetchMacro(ctx)
@@ -112,11 +117,14 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 		emit("Makro: %s", combinedMacro)
 	}
 
-	asOf := time.Now().UTC().Format("2006-01-02")
-	dueDate := time.Now().UTC().AddDate(0, 0, 28).Format("2006-01-02")
+	now := time.Now().UTC()
+	asOf := now.Format("2006-01-02")
+	runTime := now.Format("15:04:05")
+	dueDate := now.AddDate(0, 0, normDays).Format("2006-01-02")
+
 	results := make([]models.AnalysisResult, 0, len(companies))
 	prices := make(map[string]*collector.PriceSnapshot, len(companies))
-	ledgerEntries := make([]storage.PredictionRecord, 0, len(companies))
+	predRecords := make([]storage.PredictionRecord, 0, len(companies))
 
 	for idx, comp := range companies {
 		if ctx.Err() != nil {
@@ -188,6 +196,7 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 			sig, err = llmClient.AnalyzeCompany(ctx, analyzer.CompanyInput{
 				Company:      comp,
 				AsOfDate:     asOf,
+				HorizonDays:  normDays,
 				Financials:   fin,
 				Insider:      insider,
 				Filings:      corpFilings,
@@ -200,7 +209,7 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 			}
 		}
 
-		score, forecast, summary := scoring.Evaluate(fin, insider, sig)
+		score, forecast, summary := scoring.Evaluate(fin, insider, sig, normDays)
 
 		sources := make([]string, 0, len(corpFilings)+len(headlines))
 		for _, f := range corpFilings {
@@ -225,50 +234,64 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 			Sources:       sources,
 		})
 
+		entryPrice := 0.0
 		if priceSnap != nil && priceSnap.Price > 0 {
-			ledgerEntries = append(ledgerEntries, storage.PredictionRecord{
-				RunDate:    asOf,
-				DueDate:    dueDate,
-				Ticker:     comp.Ticker,
-				Model:      modelUsed,
-				EntryPrice: priceSnap.Price,
-				TotalScore: score.TotalScore,
-				ProbUp:     forecast.ProbUp,
-				ProbDown:   forecast.ProbDown,
-				Confidence: forecast.Confidence,
-			})
+			entryPrice = priceSnap.Price
 		}
+		predRecords = append(predRecords, storage.PredictionRecord{
+			RunDate:      asOf,
+			RunTime:      runTime,
+			HorizonDays:  normDays,
+			HorizonTag:   hTag,
+			HorizonLabel: hLabel,
+			DueDate:      dueDate,
+			Ticker:       comp.Ticker,
+			CompanyName:  comp.Name,
+			Model:        modelUsed,
+			EntryPrice:   entryPrice,
+			TotalScore:   score.TotalScore,
+			ProbUp:       forecast.ProbUp,
+			ProbDown:     forecast.ProbDown,
+			Confidence:   forecast.Confidence,
+			Summary:      summary,
+			KeyDrivers:   forecast.KeyDrivers,
+			KeyRisks:     forecast.KeyRisks,
+			Sources:      sources,
+		})
 	}
 
 	sort.Slice(results, func(i, j int) bool {
 		return results[i].Score.TotalScore > results[j].Score.TotalScore
 	})
 
-	logged := 0
-	if path := strings.TrimSpace(opts.LedgerPath); path != "" && len(ledgerEntries) > 0 {
-		n, err := storage.Upsert(path, ledgerEntries)
+	var savedFiles []string
+	if dir := strings.TrimSpace(opts.PredictionsDir); dir != "" && len(predRecords) > 0 {
+		paths, err := storage.SaveSeparate(dir, predRecords)
 		if err != nil {
 			return nil, err
 		}
-		logged = n
-		emit("Zapisano %d prognoz do %s (termin oceny: %s).", n, path, dueDate)
+		savedFiles = paths
+		emit("Zapisano %d osobnych plików prognoz w %s (termin oceny: %s).", len(paths), dir, dueDate)
 	}
 
 	if outPath := strings.TrimSpace(opts.OutPath); outPath != "" {
 		if err := writeJSONAtomic(outPath, results); err != nil {
 			return nil, err
 		}
-		emit("Zapisano raport do %s.", outPath)
+		emit("Zapisano podgląd ostatniego rankingu do %s.", outPath)
 	}
 
 	return &RunResult{
-		AsOfDate:    asOf,
-		DueDate:     dueDate,
-		ModelUsed:   modelUsed,
-		Market:      marketCtx,
-		Results:     results,
-		Prices:      prices,
-		LoggedCount: logged,
+		AsOfDate:     asOf,
+		DueDate:      dueDate,
+		HorizonDays:  normDays,
+		HorizonTag:   hTag,
+		HorizonLabel: hLabel,
+		ModelUsed:    modelUsed,
+		Market:       marketCtx,
+		Results:      results,
+		Prices:       prices,
+		SavedFiles:   savedFiles,
 	}, nil
 }
 

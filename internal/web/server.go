@@ -15,6 +15,7 @@ import (
 	"github.com/tomik76/akcje/internal/analyzer"
 	"github.com/tomik76/akcje/internal/collector"
 	"github.com/tomik76/akcje/internal/models"
+	"github.com/tomik76/akcje/internal/scoring"
 	"github.com/tomik76/akcje/internal/storage"
 	"github.com/tomik76/akcje/internal/watchlist"
 )
@@ -24,13 +25,14 @@ var indexHTML []byte
 
 // Config configures the embedded Polish web GUI server.
 type Config struct {
-	Addr          string
-	WatchlistPath string
-	LedgerPath    string
-	OutPath       string
-	UserAgent     string
-	APIKey        string
-	DefaultModel  string
+	Addr           string
+	WatchlistPath  string
+	PredictionsDir string
+	OutPath        string
+	UserAgent      string
+	APIKey         string
+	DefaultModel   string
+	DefaultHorizon int
 }
 
 // Server serves the embedded dashboard and JSON API on localhost.
@@ -38,15 +40,16 @@ type Server struct {
 	cfg    Config
 	market *collector.MarketClient
 
-	mu        sync.Mutex
-	running   bool
-	runSeq    int
-	lastErr   string
-	logs      []string
-	results   []models.AnalysisResult
-	prices    map[string]*collector.PriceSnapshot
-	marketCtx models.MarketContext
-	modelUsed string
+	mu           sync.Mutex
+	running      bool
+	runSeq       int
+	lastErr      string
+	logs         []string
+	results      []models.AnalysisResult
+	prices       map[string]*collector.PriceSnapshot
+	marketCtx    models.MarketContext
+	modelUsed    string
+	horizonLabel string
 }
 
 // NewServer constructs a Server and preloads the latest saved JSON snapshot if present.
@@ -57,11 +60,18 @@ func NewServer(cfg Config) *Server {
 	if strings.TrimSpace(cfg.DefaultModel) == "" {
 		cfg.DefaultModel = analyzer.DefaultModel
 	}
+	if strings.TrimSpace(cfg.PredictionsDir) == "" {
+		cfg.PredictionsDir = "data/predictions"
+	}
+	normDays, _, hLabel := scoring.NormalizeHorizon(cfg.DefaultHorizon)
+	cfg.DefaultHorizon = normDays
+
 	s := &Server{
-		cfg:       cfg,
-		market:    collector.NewMarketClient(),
-		prices:    make(map[string]*collector.PriceSnapshot),
-		modelUsed: cfg.DefaultModel,
+		cfg:          cfg,
+		market:       collector.NewMarketClient(),
+		prices:       make(map[string]*collector.PriceSnapshot),
+		modelUsed:    cfg.DefaultModel,
+		horizonLabel: hLabel,
 	}
 	s.preloadSnapshot()
 	return s
@@ -81,6 +91,7 @@ func (s *Server) preloadSnapshot() {
 	}
 	s.results = res
 	s.marketCtx = res[0].Market
+	_, _, s.horizonLabel = scoring.NormalizeHorizon(res[0].Forecast.HorizonDays)
 }
 
 // ListenAndServe starts the localhost HTTP server.
@@ -94,6 +105,7 @@ func (s *Server) ListenAndServe() error {
 	mux.HandleFunc("POST /api/watchlist/remove", s.handleWatchlistRemove)
 	mux.HandleFunc("POST /api/run", s.handleRun)
 	mux.HandleFunc("GET /api/ledger", s.handleLedger)
+	mux.HandleFunc("GET /api/prediction", s.handlePredictionFile)
 	mux.HandleFunc("POST /api/grade", s.handleGrade)
 
 	srv := &http.Server{
@@ -135,23 +147,28 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	lastErr := s.lastErr
 	logs := append([]string(nil), s.logs...)
 	modelUsed := s.modelUsed
+	hLabel := s.horizonLabel
 	s.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"watchlist":      wl,
-		"results":        results,
-		"prices":         prices,
-		"changes_4w":     chg4W,
-		"market":         market,
-		"models":         analyzer.DefaultModels(),
-		"default_model":  s.cfg.DefaultModel,
-		"model_used":     modelUsed,
-		"has_gemini_key": strings.TrimSpace(s.cfg.APIKey) != "",
-		"has_sec_ua":     strings.TrimSpace(s.cfg.UserAgent) != "",
-		"running":        running,
-		"run_seq":        runSeq,
-		"last_error":     lastErr,
-		"logs":           logs,
+		"watchlist":       wl,
+		"results":         results,
+		"prices":          prices,
+		"changes_4w":      chg4W,
+		"market":          market,
+		"models":          analyzer.DefaultModels(),
+		"default_model":   s.cfg.DefaultModel,
+		"model_used":      modelUsed,
+		"horizons":        scoring.SupportedHorizons(),
+		"default_horizon": s.cfg.DefaultHorizon,
+		"horizon_label":   hLabel,
+		"predictions_dir": s.cfg.PredictionsDir,
+		"has_gemini_key":  strings.TrimSpace(s.cfg.APIKey) != "",
+		"has_sec_ua":      strings.TrimSpace(s.cfg.UserAgent) != "",
+		"running":         running,
+		"run_seq":         runSeq,
+		"last_error":      lastErr,
+		"logs":            logs,
 	})
 }
 
@@ -267,7 +284,6 @@ func (s *Server) handleWatchlistAdd(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	// Reload to ensure consistent 10-digit CIK normalization.
 	normalized, _ := watchlist.Load(s.cfg.WatchlistPath)
 	writeJSON(w, http.StatusOK, map[string]any{"watchlist": normalized})
 }
@@ -314,11 +330,12 @@ func (s *Server) handleWatchlistRemove(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Model     string `json:"model"`
-		MacroNote string `json:"macro_note"`
-		Filings   int    `json:"filings"`
-		Form4Days int    `json:"form4_days"`
-		NewsMax   int    `json:"news_max"`
+		Model       string `json:"model"`
+		HorizonDays int    `json:"horizon_days"`
+		MacroNote   string `json:"macro_note"`
+		Filings     int    `json:"filings"`
+		Form4Days   int    `json:"form4_days"`
+		NewsMax     int    `json:"news_max"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -335,6 +352,7 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 	if chosenModel == "" {
 		chosenModel = s.cfg.DefaultModel
 	}
+	normDays, _, _ := scoring.NormalizeHorizon(req.HorizonDays)
 
 	s.mu.Lock()
 	if s.running {
@@ -349,16 +367,17 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 
 	go s.executeRun(agent.Options{
-		WatchlistPath: s.cfg.WatchlistPath,
-		UserAgent:     s.cfg.UserAgent,
-		APIKey:        s.cfg.APIKey,
-		Model:         chosenModel,
-		MacroNote:     req.MacroNote,
-		FilingsPerCo:  req.Filings,
-		Form4Days:     req.Form4Days,
-		NewsMax:       req.NewsMax,
-		LedgerPath:    s.cfg.LedgerPath,
-		OutPath:       s.cfg.OutPath,
+		WatchlistPath:  s.cfg.WatchlistPath,
+		UserAgent:      s.cfg.UserAgent,
+		APIKey:         s.cfg.APIKey,
+		Model:          chosenModel,
+		MacroNote:      req.MacroNote,
+		HorizonDays:    normDays,
+		FilingsPerCo:   req.Filings,
+		Form4Days:      req.Form4Days,
+		NewsMax:        req.NewsMax,
+		PredictionsDir: s.cfg.PredictionsDir,
+		OutPath:        s.cfg.OutPath,
 	})
 
 	writeJSON(w, http.StatusAccepted, map[string]any{"status": "started"})
@@ -393,20 +412,31 @@ func (s *Server) executeRun(opts agent.Options) {
 	s.prices = res.Prices
 	s.marketCtx = res.Market
 	s.modelUsed = res.ModelUsed
-	s.logs = append(s.logs, fmt.Sprintf("%s  Zakończono: %d spółek (model: %s).",
-		time.Now().Format("15:04:05"), len(res.Results), res.ModelUsed))
+	s.horizonLabel = res.HorizonLabel
+	s.logs = append(s.logs, fmt.Sprintf("%s  Zakończono: %d spółek (model: %s, horyzont: %s, plików: %d).",
+		time.Now().Format("15:04:05"), len(res.Results), res.ModelUsed, res.HorizonLabel, len(res.SavedFiles)))
 }
 
 func (s *Server) handleLedger(w http.ResponseWriter, r *http.Request) {
-	recs, err := storage.Load(s.cfg.LedgerPath)
+	recs, err := storage.LoadDir(s.cfg.PredictionsDir)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"records": recs,
-		"stats":   summarizeLedger(recs),
+		"dir":     s.cfg.PredictionsDir,
 	})
+}
+
+func (s *Server) handlePredictionFile(w http.ResponseWriter, r *http.Request) {
+	name := r.URL.Query().Get("file")
+	rec, err := storage.ReadFile(s.cfg.PredictionsDir, name)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, rec)
 }
 
 func (s *Server) handleGrade(w http.ResponseWriter, r *http.Request) {
@@ -414,53 +444,17 @@ func (s *Server) handleGrade(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	asOf := time.Now().UTC().Format("2006-01-02")
-	rep, err := storage.GradeDue(ctx, s.cfg.LedgerPath, asOf, s.market.FetchCloseOnOrAfter)
+	rep, err := storage.GradeDue(ctx, s.cfg.PredictionsDir, asOf, s.market.FetchCloseOnOrAfter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	recs, _ := storage.Load(s.cfg.LedgerPath)
+	recs, _ := storage.LoadDir(s.cfg.PredictionsDir)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"report":  rep,
 		"records": recs,
-		"stats":   summarizeLedger(recs),
+		"dir":     s.cfg.PredictionsDir,
 	})
-}
-
-func summarizeLedger(recs []storage.PredictionRecord) map[string]any {
-	var graded, pending, hits, upCalls int
-	var sumBrier, sumUpRet float64
-	for _, r := range recs {
-		if !r.Graded {
-			pending++
-			continue
-		}
-		graded++
-		sumBrier += r.BrierScore
-		predUp := r.ProbUp >= 0.5
-		if predUp == r.OutcomeUp {
-			hits++
-		}
-		if predUp {
-			upCalls++
-			sumUpRet += r.ReturnPct
-		}
-	}
-	hitRate, avgBrier, avgUp := 0.0, 0.0, 0.0
-	if graded > 0 {
-		hitRate = (float64(hits) / float64(graded)) * 100.0
-		avgBrier = sumBrier / float64(graded)
-	}
-	if upCalls > 0 {
-		avgUp = sumUpRet / float64(upCalls)
-	}
-	return map[string]any{
-		"total_graded":           graded,
-		"pending_count":          pending,
-		"hit_rate_pct":           hitRate,
-		"avg_brier":              avgBrier,
-		"avg_return_up_call_pct": avgUp,
-	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

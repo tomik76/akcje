@@ -34,7 +34,7 @@ func Evaluate(
 	}
 
 	var drivers, risks []string
-	summary := "Quantitative-only run (GEMINI_API_KEY not set); catalyst, sentiment, and macro scores defaulted to neutral 50."
+	summary := "Quantitative-only or LLM fallback (catalyst, sentiment, and macro defaulted to neutral 50)."
 
 	if sig != nil {
 		sb.Catalysts = clamp(sig.CatalystScore, 0, 100)
@@ -57,8 +57,8 @@ func Evaluate(
 	sb.Sentiment = round1(sb.Sentiment)
 	sb.MacroFit = round1(sb.MacroFit)
 
-	// Logistic curve centered at 50, conservatively clamped to [0.25, 0.75].
-	rawProbUp := 1.0 / (1.0 + math.Exp(-0.045*(sb.TotalScore-50.0)))
+	// Milder logistic slope (0.035) prevents high-growth watchlists from pinning at 75%.
+	rawProbUp := 1.0 / (1.0 + math.Exp(-0.035*(sb.TotalScore-50.0)))
 	probUp := math.Round(clamp(rawProbUp, minProbUp, maxProbUp)*1000) / 1000
 	probDown := math.Round((1.0-probUp)*1000) / 1000
 
@@ -92,38 +92,39 @@ func Evaluate(
 	return sb, fc, summary
 }
 
+// scoreFundamentals uses smooth tanh curves centered on healthy baselines
+// (10% YoY growth, 12% operating margin) so elite issuers separate cleanly below 100.
 func scoreFundamentals(fin *models.FinancialSnapshot) float64 {
 	if fin == nil {
 		return 50.0
 	}
 	score := 50.0
+	score += math.Tanh((fin.RevenueYoYPct-10.0)/35.0) * 24.0
+	score += math.Tanh((fin.OperatingMargin-12.0)/22.0) * 18.0
 
-	// Revenue YoY growth: +40% YoY => +25 pts, -40% YoY => -25 pts.
-	score += clamp((fin.RevenueYoYPct/40.0)*25.0, -25.0, 25.0)
-
-	// Operating margin: 30% => +18 pts, -30% => -18 pts.
-	score += clamp((fin.OperatingMargin/30.0)*18.0, -18.0, 18.0)
-
-	// Balance-sheet net cash vs heavy leverage nudge.
 	if fin.CashAndEquiv > fin.LongTermDebt && fin.LongTermDebt >= 0 {
-		score += 7.0
+		score += 5.0
 	} else if fin.CashAndEquiv > 0 && fin.LongTermDebt > fin.CashAndEquiv*4.0 {
-		score -= 7.0
+		score -= 5.0
 	}
 
 	return clamp(score, 0, 100)
 }
 
+// scoreInsider treats open-market buys much more strongly than routine executive sales
+// (which are frequently pre-scheduled 10b5-1 diversification plans).
 func scoreInsider(ins *models.InsiderSummary) float64 {
 	if ins == nil || (ins.BuysCount == 0 && ins.SellsCount == 0) {
 		return 50.0
 	}
 	score := 50.0
 
-	// Smoothly saturate net open-market dollar flow around +/- $5M.
-	score += math.Tanh(ins.NetValueUSD/5_000_000.0) * 25.0
+	if ins.NetValueUSD > 0 {
+		score += math.Tanh(ins.NetValueUSD/5_000_000.0) * 25.0
+	} else if ins.NetValueUSD < 0 {
+		score -= math.Tanh((-ins.NetValueUSD)/100_000_000.0) * 10.0
+	}
 
-	// Cluster open-market buying bonus.
 	switch {
 	case ins.DistinctBuyers >= 3:
 		score += 14.0
@@ -131,9 +132,8 @@ func scoreInsider(ins *models.InsiderSummary) float64 {
 		score += 8.0
 	}
 
-	// Only penalize selling clusters when there is zero insider buying.
 	if ins.BuysCount == 0 && ins.DistinctSellers >= 3 {
-		score -= 8.0
+		score -= 4.0
 	}
 
 	return clamp(score, 0, 100)

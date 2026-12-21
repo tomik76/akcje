@@ -34,7 +34,7 @@ func run() error {
 	watchlistPath := flag.String("watchlist", "configs/watchlist.json", "path to JSON watchlist file")
 	userAgent := flag.String("user-agent", "", "SEC EDGAR User-Agent header (or set SEC_USER_AGENT env var)")
 	model := flag.String("model", "", "Gemini model ID (default: gemini-3.5-flash-lite, or GEMINI_MODEL env var)")
-	macroNote := flag.String("macro", "", "optional current macro environment summary passed to Gemini")
+	macroNote := flag.String("macro", "", "optional extra macro note appended to live FRED indicators")
 	limit := flag.Int("limit", 0, "max companies to scan (0 = all)")
 	filingsPerCo := flag.Int("filings", 5, "number of recent 10-K/10-Q/8-K filings per company")
 	form4Days := flag.Int("form4-days", 60, "lookback days for Form 4 insider XML trades")
@@ -58,6 +58,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	marketClient := collector.NewMarketClient()
 
 	var llmClient *analyzer.Client
 	if apiKey := strings.TrimSpace(os.Getenv("GEMINI_API_KEY")); apiKey != "" {
@@ -71,14 +72,33 @@ func run() error {
 		}
 		fmt.Printf("LLM enabled: %s\n", llmClient.Model())
 	} else {
-		fmt.Println("LLM disabled (GEMINI_API_KEY not set) — running quantitative SEC + Form 4 mode.")
+		fmt.Println("LLM disabled (GEMINI_API_KEY not set) — running quantitative mode.")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
+
+	// Fetch live macro backdrop from FRED once per run.
+	marketCtx, mErr := marketClient.FetchMacro(ctx)
+	if mErr != nil {
+		fmt.Fprintf(os.Stderr, "warning: FRED macro error: %v\n", mErr)
+	}
+	combinedMacro := marketCtx.MacroSummary
+	if extra := strings.TrimSpace(*macroNote); extra != "" {
+		if combinedMacro != "" {
+			combinedMacro += " | Note: " + extra
+		} else {
+			combinedMacro = extra
+		}
+	}
+	marketCtx.MacroSummary = combinedMacro
+	if combinedMacro != "" {
+		fmt.Printf("Macro: %s\n", combinedMacro)
+	}
 
 	asOf := time.Now().UTC().Format("2006-01-02")
 	results := make([]models.AnalysisResult, 0, len(companies))
+	prices := make(map[string]*collector.PriceSnapshot, len(companies))
 
 	for _, comp := range companies {
 		fmt.Printf("\nScanning %s (%s)...\n", comp.Ticker, comp.Name)
@@ -105,6 +125,13 @@ func run() error {
 			fmt.Fprintf(os.Stderr, "  warning: financials error for %s: %v\n", comp.Ticker, finErr)
 		}
 
+		priceSnap, pErr := marketClient.FetchPriceSnapshot(ctx, comp.Ticker)
+		if pErr != nil {
+			fmt.Fprintf(os.Stderr, "  warning: price fetch skipped for %s: %v\n", comp.Ticker, pErr)
+		} else {
+			prices[comp.Ticker] = priceSnap
+		}
+
 		var sig *analyzer.Signal
 		if llmClient != nil {
 			var snippet8K string
@@ -116,6 +143,16 @@ func run() error {
 					break
 				}
 			}
+			companyMacro := combinedMacro
+			if priceSnap != nil {
+				priceLine := fmt.Sprintf("Recent stock price: $%.2f (as of %s, 4W change %+.1f%%, vs 3M high %+.1f%%)",
+					priceSnap.Price, priceSnap.AsOfDate, priceSnap.Return4WPct, priceSnap.DistFrom3MHighPct)
+				if companyMacro != "" {
+					companyMacro += " | " + priceLine
+				} else {
+					companyMacro = priceLine
+				}
+			}
 			sig, err = llmClient.AnalyzeCompany(ctx, analyzer.CompanyInput{
 				Company:      comp,
 				AsOfDate:     asOf,
@@ -123,7 +160,7 @@ func run() error {
 				Insider:      insider,
 				Filings:      corpFilings,
 				Latest8KText: snippet8K,
-				MacroNote:    *macroNote,
+				MacroNote:    companyMacro,
 			})
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "  warning: LLM analysis error for %s: %v\n", comp.Ticker, err)
@@ -143,14 +180,11 @@ func run() error {
 			LatestFilings: corpFilings,
 			Financials:    fin,
 			Insider:       insider,
-			Market: models.MarketContext{
-				CapturedAt:   time.Now().UTC(),
-				MacroSummary: strings.TrimSpace(*macroNote),
-			},
-			Score:    score,
-			Forecast: forecast,
-			Summary:  summary,
-			Sources:  sources,
+			Market:        marketCtx,
+			Score:         score,
+			Forecast:      forecast,
+			Summary:       summary,
+			Sources:       sources,
 		})
 	}
 
@@ -159,15 +193,22 @@ func run() error {
 	})
 
 	fmt.Printf("\n=== AKCJE 4-WEEK RANKING (%s) ===\n", asOf)
-	fmt.Printf("%-6s %-6s %-7s %-7s %-6s %-6s %-6s %-6s %-10s %-6s\n",
-		"TICKER", "SCORE", "PROB_UP", "PROB_DN", "FUND", "INSDR", "CAT", "SENT", "NET_F4", "CONF")
+	fmt.Printf("%-6s %-8s %-7s %-6s %-7s %-7s %-6s %-6s %-6s %-6s %-10s %-6s\n",
+		"TICKER", "PRICE", "4W_CHG", "SCORE", "PROB_UP", "PROB_DN", "FUND", "INSDR", "CAT", "SENT", "NET_F4", "CONF")
 	for _, r := range results {
+		priceStr, chgStr := "-", "-"
+		if ps := prices[r.Company.Ticker]; ps != nil {
+			priceStr = fmt.Sprintf("$%.2f", ps.Price)
+			chgStr = fmt.Sprintf("%+.1f%%", ps.Return4WPct)
+		}
 		netF4 := "$0"
 		if r.Insider != nil {
 			netF4 = formatUSD(r.Insider.NetValueUSD)
 		}
-		fmt.Printf("%-6s %5.1f  %5.1f%%  %5.1f%%  %5.1f  %5.1f  %5.1f  %5.1f  %-10s %-6s\n",
+		fmt.Printf("%-6s %-8s %-7s %5.1f  %5.1f%%  %5.1f%%  %5.1f  %5.1f  %5.1f  %5.1f  %-10s %-6s\n",
 			r.Company.Ticker,
+			priceStr,
+			chgStr,
 			r.Score.TotalScore,
 			r.Forecast.ProbUp*100,
 			r.Forecast.ProbDown*100,

@@ -11,21 +11,100 @@ import (
 	"time"
 )
 
-// ModelOption represents one selectable Gemini model ID and human-readable label.
+// ModelOption represents one selectable Gemini model ID, label, and supported thinking levels.
 type ModelOption struct {
-	ID    string `json:"id"`
-	Label string `json:"label"`
+	ID              string   `json:"id"`
+	Label           string   `json:"label"`
+	ThinkingLevels  []string `json:"thinking_levels,omitempty"`
+	DefaultThinking string   `json:"default_thinking,omitempty"`
+}
+
+// ThinkingSpecForModel returns the valid thinkingLevel values and server default
+// for a given Gemini model ID (nil slice means do not send thinkingConfig).
+func ThinkingSpecForModel(modelID string) ([]string, string) {
+	low := strings.ToLower(strings.TrimSpace(modelID))
+	switch {
+	case strings.HasPrefix(low, "gemini-4-carbon"):
+		return []string{"LOW", "MEDIUM", "HIGH"}, "MEDIUM"
+	case strings.HasPrefix(low, "gemini-4-neon"):
+		return []string{"LOW", "MEDIUM", "HIGH", "XHIGH"}, "HIGH"
+	case strings.HasPrefix(low, "gemini-4-hydrogen"):
+		return []string{"LOW", "MEDIUM", "HIGH", "XHIGH"}, "HIGH"
+	case strings.HasPrefix(low, "gemini-helium"):
+		return []string{"MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"}, "HIGH"
+	case strings.HasPrefix(low, "gemini-3.8-flash"):
+		return []string{"LOW", "MEDIUM", "HIGH"}, "MEDIUM"
+	case strings.HasPrefix(low, "gemini-3.6-flash"):
+		return []string{"MINIMAL", "LOW", "MEDIUM", "HIGH"}, "MEDIUM"
+	case strings.HasPrefix(low, "gemini-3.5-flash-lite"):
+		return []string{"MINIMAL", "LOW", "MEDIUM", "HIGH"}, "MINIMAL"
+	case strings.HasPrefix(low, "gemini-3.1-flash-lite"):
+		return []string{"MINIMAL", "LOW", "MEDIUM", "HIGH"}, "MINIMAL"
+	case strings.HasPrefix(low, "gemini-3.1-pro"):
+		return []string{"LOW", "MEDIUM", "HIGH"}, "HIGH"
+	case strings.HasPrefix(low, "gemini-3-flash"):
+		return []string{"MINIMAL", "LOW", "MEDIUM", "HIGH"}, "HIGH"
+	case strings.HasPrefix(low, "gemini-3-pro"):
+		return []string{"LOW", "HIGH"}, "HIGH"
+	case strings.HasPrefix(low, "gemini-2.5"):
+		return nil, ""
+	default:
+		return nil, ""
+	}
+}
+
+// NormalizeThinkingLevel validates requested against modelID's supported levels.
+// It returns:
+//   - sendLevel: exact uppercase enum to send in thinkingConfig.thinkingLevel ("" = omit and use server default)
+//   - effectiveLabel: lowercase label recorded with the model name ("" if model has no thinkingLevel spec)
+func NormalizeThinkingLevel(modelID, requested string) (sendLevel string, effectiveLabel string) {
+	levels, def := ThinkingSpecForModel(modelID)
+	if len(levels) == 0 {
+		return "", ""
+	}
+	req := strings.ToUpper(strings.TrimSpace(requested))
+	if req == "" || req == "DEFAULT" {
+		return "", strings.ToLower(def)
+	}
+	for _, lv := range levels {
+		if lv == req {
+			return lv, strings.ToLower(lv)
+		}
+	}
+	// Never send an unsupported level (avoids HTTP 400).
+	return "", strings.ToLower(def)
+}
+
+// FormatModelWithThinking formats a model identifier with its effective thinking tier.
+func FormatModelWithThinking(modelID, effectiveThinking string) string {
+	m := strings.TrimSpace(modelID)
+	t := strings.ToLower(strings.TrimSpace(effectiveThinking))
+	if t == "" {
+		return m
+	}
+	return fmt.Sprintf("%s@%s", m, t)
+}
+
+func makeModelOption(id, label string) ModelOption {
+	levels, def := ThinkingSpecForModel(id)
+	return ModelOption{
+		ID:              id,
+		Label:           label,
+		ThinkingLevels:  levels,
+		DefaultThinking: def,
+	}
 }
 
 // DefaultModels returns curated live Gemini models as of December 2026.
 func DefaultModels() []ModelOption {
 	return []ModelOption{
-		{ID: "gemini-3.5-flash-lite", Label: "gemini-3.5-flash-lite — domyślny, szybki i tani"},
-		{ID: "gemini-3.8-flash", Label: "gemini-3.8-flash — najnowszy Flash do agentów"},
-		{ID: "gemini-4-hydrogen", Label: "gemini-4-hydrogen — Gemini 4 (testowy)"},
-		{ID: "gemini-4-neon", Label: "gemini-4-neon — Gemini 4 szybki (płatny)"},
-		{ID: "gemini-4-carbon", Label: "gemini-4-carbon — Gemini 4 flagowy (płatny)"},
-		{ID: "gemini-2.5-flash-lite", Label: "gemini-2.5-flash-lite — starszy, najtańszy"},
+		makeModelOption("gemini-3.5-flash-lite", "gemini-3.5-flash-lite — domyślny, szybki i tani"),
+		makeModelOption("gemini-3.8-flash", "gemini-3.8-flash — najnowszy Flash do agentów"),
+		makeModelOption("gemini-helium", "gemini-helium — szybki i bardzo dokładny"),
+		makeModelOption("gemini-4-hydrogen", "gemini-4-hydrogen — Gemini 4 (testowy)"),
+		makeModelOption("gemini-4-neon", "gemini-4-neon — Gemini 4 szybki (płatny)"),
+		makeModelOption("gemini-4-carbon", "gemini-4-carbon — Gemini 4 flagowy (płatny)"),
+		makeModelOption("gemini-2.5-flash-lite", "gemini-2.5-flash-lite — starszy, najtańszy"),
 	}
 }
 
@@ -88,7 +167,7 @@ func ListModels(ctx context.Context, apiKey string) ([]ModelOption, error) {
 		if dn := strings.TrimSpace(m.DisplayName); dn != "" && !strings.EqualFold(dn, id) {
 			label = fmt.Sprintf("%s — %s", id, dn)
 		}
-		opts = append(opts, ModelOption{ID: id, Label: label})
+		opts = append(opts, makeModelOption(id, label))
 	}
 
 	if len(opts) == 0 {

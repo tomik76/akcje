@@ -57,19 +57,27 @@ type Signal struct {
 	KeyRisks       []string `json:"key_risks"`
 }
 
-// Client calls the Gemini generateContent REST API with RPM pacing and structured JSON output.
+// Client calls the Gemini generateContent REST API with RPM pacing, thinkingLevel control,
+// and structured JSON output.
 type Client struct {
-	apiKey     string
-	model      string
-	httpClient *http.Client
-	minDelay   time.Duration
+	apiKey            string
+	model             string
+	thinkingLevel     string // uppercase enum to send ("" = omit and use server default)
+	effectiveThinking string // lowercase label recorded in reports/predictions
+	httpClient        *http.Client
+	minDelay          time.Duration
 
 	mu      sync.Mutex
 	lastReq time.Time
 }
 
-// NewClient constructs a Gemini REST client with per-model RPM pacing.
+// NewClient constructs a Gemini REST client using the model's default thinking level.
 func NewClient(apiKey, model string) (*Client, error) {
+	return NewClientWithThinking(apiKey, model, "")
+}
+
+// NewClientWithThinking constructs a Gemini REST client with a validated thinking level.
+func NewClientWithThinking(apiKey, model, thinkingLevel string) (*Client, error) {
 	key := strings.TrimSpace(apiKey)
 	if key == "" {
 		return nil, fmt.Errorf("GEMINI_API_KEY is empty")
@@ -78,11 +86,14 @@ func NewClient(apiKey, model string) (*Client, error) {
 	if m == "" {
 		m = DefaultModel
 	}
+	sendLevel, effLabel := NormalizeThinkingLevel(m, thinkingLevel)
 	return &Client{
-		apiKey:     key,
-		model:      m,
-		httpClient: &http.Client{Timeout: 45 * time.Second},
-		minDelay:   minDelayForModel(m),
+		apiKey:            key,
+		model:             m,
+		thinkingLevel:     sendLevel,
+		effectiveThinking: effLabel,
+		httpClient:        &http.Client{Timeout: 60 * time.Second},
+		minDelay:          minDelayForModel(m),
 	}, nil
 }
 
@@ -95,9 +106,20 @@ func minDelayForModel(model string) time.Duration {
 	return 13 * time.Second
 }
 
-// Model returns the configured Gemini model ID.
+// Model returns the raw Gemini model ID.
 func (c *Client) Model() string {
 	return c.model
+}
+
+// ThinkingLevel returns the effective lowercase thinking level label (or "" if not applicable).
+func (c *Client) ThinkingLevel() string {
+	return c.effectiveThinking
+}
+
+// DisplayModel returns the model identifier annotated with its effective thinking level
+// (e.g. "gemini-3.5-flash-lite@high").
+func (c *Client) DisplayModel() string {
+	return FormatModelWithThinking(c.model, c.effectiveThinking)
 }
 
 type geminiRequest struct {
@@ -115,9 +137,14 @@ type geminiPart struct {
 	Text string `json:"text"`
 }
 
+type geminiThinkingConfig struct {
+	ThinkingLevel string `json:"thinkingLevel,omitempty"`
+}
+
 type geminiGenConfig struct {
-	ResponseMimeType string         `json:"responseMimeType"`
-	ResponseSchema   map[string]any `json:"responseSchema"`
+	ResponseMimeType string                `json:"responseMimeType"`
+	ResponseSchema   map[string]any        `json:"responseSchema"`
+	ThinkingConfig   *geminiThinkingConfig `json:"thinkingConfig,omitempty"`
 }
 
 type geminiResponse struct {
@@ -136,6 +163,14 @@ type geminiResponse struct {
 
 // AnalyzeCompany requests structured qualitative signals from Gemini.
 func (c *Client) AnalyzeCompany(ctx context.Context, in CompanyInput) (*Signal, error) {
+	genCfg := geminiGenConfig{
+		ResponseMimeType: "application/json",
+		ResponseSchema:   signalSchema(),
+	}
+	if c.thinkingLevel != "" {
+		genCfg.ThinkingConfig = &geminiThinkingConfig{ThinkingLevel: c.thinkingLevel}
+	}
+
 	reqPayload := geminiRequest{
 		SystemInstruction: &geminiContent{
 			Parts: []geminiPart{{Text: systemPrompt}},
@@ -147,10 +182,7 @@ func (c *Client) AnalyzeCompany(ctx context.Context, in CompanyInput) (*Signal, 
 			},
 		},
 		// Intentionally omit temperature, topP, topK, and penalties (not supported on gemini-3.5-flash-lite).
-		GenerationConfig: geminiGenConfig{
-			ResponseMimeType: "application/json",
-			ResponseSchema:   signalSchema(),
-		},
+		GenerationConfig: genCfg,
 	}
 
 	body, err := json.Marshal(reqPayload)

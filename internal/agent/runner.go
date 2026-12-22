@@ -30,6 +30,7 @@ type Options struct {
 	UserAgent      string
 	APIKey         string
 	Model          string
+	ThinkingLevel  string
 	MacroNote      string
 	HorizonDays    int
 	Limit          int
@@ -98,11 +99,11 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 	var llmClient *analyzer.Client
 	modelUsed := "quant-only"
 	if key := strings.TrimSpace(opts.APIKey); key != "" {
-		llmClient, err = analyzer.NewClient(key, opts.Model)
+		llmClient, err = analyzer.NewClientWithThinking(key, opts.Model, opts.ThinkingLevel)
 		if err != nil {
 			return nil, err
 		}
-		modelUsed = llmClient.Model()
+		modelUsed = llmClient.DisplayModel()
 		emit("LLM aktywny: %s | Horyzont: %s (%s)", modelUsed, hLabel, hTag)
 	} else {
 		emit("LLM wyłączony (brak GEMINI_API_KEY) — tryb ilościowy | Horyzont: %s (%s)", hLabel, hTag)

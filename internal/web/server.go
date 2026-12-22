@@ -27,15 +27,16 @@ var indexHTML []byte
 
 // Config configures the embedded Polish web GUI server.
 type Config struct {
-	Addr           string
-	WatchlistPath  string
-	PredictionsDir string
-	ReportsDir     string
-	OutPath        string
-	UserAgent      string
-	APIKey         string
-	DefaultModel   string
-	DefaultHorizon int
+	Addr            string
+	WatchlistPath   string
+	PredictionsDir  string
+	ReportsDir      string
+	OutPath         string
+	UserAgent       string
+	APIKey          string
+	DefaultModel    string
+	DefaultThinking string
+	DefaultHorizon  int
 }
 
 // Server serves the embedded dashboard and JSON API on localhost.
@@ -165,27 +166,28 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"watchlist":       wl,
-		"results":         results,
-		"prices":          prices,
-		"changes_4w":      chg4W,
-		"world_news":      worldNews,
-		"market":          market,
-		"models":          analyzer.DefaultModels(),
-		"default_model":   s.cfg.DefaultModel,
-		"model_used":      modelUsed,
-		"horizons":        scoring.SupportedHorizons(),
-		"default_horizon": s.cfg.DefaultHorizon,
-		"horizon_label":   hLabel,
-		"predictions_dir": s.cfg.PredictionsDir,
-		"reports_dir":     s.cfg.ReportsDir,
-		"last_review":     lastReview,
-		"has_gemini_key":  strings.TrimSpace(s.cfg.APIKey) != "",
-		"has_sec_ua":      strings.TrimSpace(s.cfg.UserAgent) != "",
-		"running":         running,
-		"run_seq":         runSeq,
-		"last_error":      lastErr,
-		"logs":            logs,
+		"watchlist":        wl,
+		"results":          results,
+		"prices":           prices,
+		"changes_4w":       chg4W,
+		"world_news":       worldNews,
+		"market":           market,
+		"models":           analyzer.DefaultModels(),
+		"default_model":    s.cfg.DefaultModel,
+		"default_thinking": s.cfg.DefaultThinking,
+		"model_used":       modelUsed,
+		"horizons":         scoring.SupportedHorizons(),
+		"default_horizon":  s.cfg.DefaultHorizon,
+		"horizon_label":    hLabel,
+		"predictions_dir":  s.cfg.PredictionsDir,
+		"reports_dir":      s.cfg.ReportsDir,
+		"last_review":      lastReview,
+		"has_gemini_key":   strings.TrimSpace(s.cfg.APIKey) != "",
+		"has_sec_ua":       strings.TrimSpace(s.cfg.UserAgent) != "",
+		"running":          running,
+		"run_seq":          runSeq,
+		"last_error":       lastErr,
+		"logs":             logs,
 	})
 }
 
@@ -347,12 +349,13 @@ func (s *Server) handleWatchlistRemove(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Model       string `json:"model"`
-		HorizonDays int    `json:"horizon_days"`
-		MacroNote   string `json:"macro_note"`
-		Filings     int    `json:"filings"`
-		Form4Days   int    `json:"form4_days"`
-		NewsMax     int    `json:"news_max"`
+		Model         string `json:"model"`
+		ThinkingLevel string `json:"thinking_level"`
+		HorizonDays   int    `json:"horizon_days"`
+		MacroNote     string `json:"macro_note"`
+		Filings       int    `json:"filings"`
+		Form4Days     int    `json:"form4_days"`
+		NewsMax       int    `json:"news_max"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -388,6 +391,7 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 		UserAgent:      s.cfg.UserAgent,
 		APIKey:         s.cfg.APIKey,
 		Model:          chosenModel,
+		ThinkingLevel:  req.ThinkingLevel,
 		MacroNote:      req.MacroNote,
 		HorizonDays:    normDays,
 		FilingsPerCo:   req.Filings,
@@ -402,7 +406,7 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) executeRun(opts agent.Options) {
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 
 	appendLog := func(line string) {
@@ -439,8 +443,9 @@ func (s *Server) executeRun(opts agent.Options) {
 
 func (s *Server) handleRunReview(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		File  string `json:"file"`
-		Model string `json:"model"`
+		File          string `json:"file"`
+		Model         string `json:"model"`
+		ThinkingLevel string `json:"thinking_level"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -456,13 +461,13 @@ func (s *Server) handleRunReview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	client, err := analyzer.NewClient(s.cfg.APIKey, req.Model)
+	client, err := analyzer.NewClientWithThinking(s.cfg.APIKey, req.Model, req.ThinkingLevel)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 180*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 210*time.Second)
 	defer cancel()
 
 	out, err := client.ReviewReport(ctx, mdContent)

@@ -30,6 +30,7 @@ func run() error {
 	watchlistPath := flag.String("watchlist", "configs/watchlist.json", "path to JSON watchlist file")
 	userAgent := flag.String("user-agent", "", "SEC EDGAR User-Agent header (or set SEC_USER_AGENT env var)")
 	model := flag.String("model", "", "Gemini model ID (default: gemini-3.5-flash-lite, or GEMINI_MODEL env var)")
+	thinkingLevel := flag.String("thinking", "", "Gemini thinking level (model-dependent: MINIMAL, LOW, MEDIUM, HIGH, XHIGH; empty = model default)")
 	macroNote := flag.String("macro", "", "optional extra macro note appended to live FRED indicators")
 	horizonDays := flag.Int("horizon", 28, "forecast horizon in calendar days: 1, 2, 3, 4, 7, 14, 28, or 56")
 	limit := flag.Int("limit", 0, "max companies to scan in CLI mode (0 = all)")
@@ -60,15 +61,16 @@ func run() error {
 	// Mode 1: embedded Polish localhost Web GUI.
 	if *guiMode {
 		srv := web.NewServer(web.Config{
-			Addr:           *addr,
-			WatchlistPath:  *watchlistPath,
-			PredictionsDir: *predictionsDir,
-			ReportsDir:     *reportsDir,
-			OutPath:        *outPath,
-			UserAgent:      ua,
-			APIKey:         apiKey,
-			DefaultModel:   chosenModel,
-			DefaultHorizon: normDays,
+			Addr:            *addr,
+			WatchlistPath:   *watchlistPath,
+			PredictionsDir:  *predictionsDir,
+			ReportsDir:      *reportsDir,
+			OutPath:         *outPath,
+			UserAgent:       ua,
+			APIKey:          apiKey,
+			DefaultModel:    chosenModel,
+			DefaultThinking: *thinkingLevel,
+			DefaultHorizon:  normDays,
 		})
 		return srv.ListenAndServe()
 	}
@@ -99,14 +101,14 @@ func run() error {
 			if (r.ProbUp >= 0.5) == r.OutcomeUp {
 				mark = "HIT"
 			}
-			fmt.Printf("  [%s] %-6s %-3s run=%s due=%s entry=$%.2f exit=$%.2f (%+.2f%%) prob_up=%.1f%% brier=%.4f (%s)\n",
-				mark, r.Ticker, r.HorizonTag, r.RunDate, r.GradedDate, r.EntryPrice, r.ExitPrice, r.ReturnPct, r.ProbUp*100, r.BrierScore, r.FileName)
+			fmt.Printf("  [%s] %-6s %-3s %-28s run=%s due=%s entry=$%.2f exit=$%.2f (%+.2f%%) prob_up=%.1f%% brier=%.4f (%s)\n",
+				mark, r.Ticker, r.HorizonTag, r.Model, r.RunDate, r.GradedDate, r.EntryPrice, r.ExitPrice, r.ReturnPct, r.ProbUp*100, r.BrierScore, r.FileName)
 		}
 		return nil
 	}
 
 	// Mode 3: standard CLI run.
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 
 	res, err := agent.Run(ctx, agent.Options{
@@ -114,6 +116,7 @@ func run() error {
 		UserAgent:      ua,
 		APIKey:         apiKey,
 		Model:          chosenModel,
+		ThinkingLevel:  *thinkingLevel,
 		MacroNote:      *macroNote,
 		HorizonDays:    normDays,
 		Limit:          *limit,

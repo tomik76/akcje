@@ -71,6 +71,14 @@ func (c *Client) ReviewReport(ctx context.Context, reportMarkdown string) (*Revi
 
 	userPrompt := "Przeanalizuj krytycznie poniższy raport i zwróć pełny audyt po polsku w polu `audit_markdown` oraz skalibrowane korekty dla wszystkich spółek w polu `updates`.\n\n" + md
 
+	genCfg := geminiGenConfig{
+		ResponseMimeType: "application/json",
+		ResponseSchema:   reviewSchema(),
+	}
+	if c.thinkingLevel != "" {
+		genCfg.ThinkingConfig = &geminiThinkingConfig{ThinkingLevel: c.thinkingLevel}
+	}
+
 	reqPayload := geminiRequest{
 		SystemInstruction: &geminiContent{
 			Parts: []geminiPart{{Text: reviewSystemPrompt}},
@@ -82,10 +90,7 @@ func (c *Client) ReviewReport(ctx context.Context, reportMarkdown string) (*Revi
 			},
 		},
 		// Omit temperature, topP, topK, and penalties for cross-model compatibility.
-		GenerationConfig: geminiGenConfig{
-			ResponseMimeType: "application/json",
-			ResponseSchema:   reviewSchema(),
-		},
+		GenerationConfig: genCfg,
 	}
 
 	body, err := json.Marshal(reqPayload)
@@ -165,8 +170,9 @@ func (c *Client) ReviewReport(ctx context.Context, reportMarkdown string) (*Revi
 		})
 	}
 
+	displayModel := c.DisplayModel()
 	payload := AuditJSONPayload{
-		SourceModel: "audit:" + c.model,
+		SourceModel: "audit:" + displayModel,
 		RunDate:     runDate,
 		HorizonDays: hDays,
 		Updates:     cleanUpdates,
@@ -177,7 +183,7 @@ func (c *Client) ReviewReport(ctx context.Context, reportMarkdown string) (*Revi
 	}
 
 	return &ReviewOutput{
-		Model:         c.model,
+		Model:         displayModel,
 		AuditMarkdown: strings.TrimSpace(parsed.AuditMarkdown),
 		AuditJSON:     string(prettyJSON),
 		UpdatesCount:  len(cleanUpdates),
@@ -187,10 +193,14 @@ func (c *Client) ReviewReport(ctx context.Context, reportMarkdown string) (*Revi
 func (c *Client) postReviewWithRetry(ctx context.Context, url string, body []byte) ([]byte, error) {
 	const maxAttempts = 3
 	backoff := 3 * time.Second
-	client := &http.Client{Timeout: 120 * time.Second}
+	client := &http.Client{Timeout: 150 * time.Second}
 	var lastErr error
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if err := c.waitTurn(ctx); err != nil {
+			return nil, err
+		}
+
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 		if err != nil {
 			return nil, err

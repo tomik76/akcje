@@ -44,13 +44,14 @@
       background: var(--card); border: 1px solid var(--border);
       border-radius: 12px; padding: 14px 16px; margin-bottom: 14px;
     }
-    .controls { display: grid; grid-template-columns: 1.8fr 150px 1.6fr repeat(3, 84px); gap: 10px; align-items: end; }
-    @media (max-width: 1040px) { .controls { grid-template-columns: 1fr 1fr; } }
+    .controls { display: grid; grid-template-columns: 1.7fr 150px 136px 1.3fr repeat(3, 74px); gap: 10px; align-items: end; }
+    @media (max-width: 1120px) { .controls { grid-template-columns: 1fr 1fr; } }
     label { display: block; font-size: 11px; color: var(--muted); margin-bottom: 4px; text-transform: uppercase; letter-spacing: .4px; }
     input, select, textarea {
       width: 100%; background: var(--card2); color: var(--text);
       border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 13px;
     }
+    select:disabled { opacity: .6; cursor: not-allowed; }
     textarea {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 12px; min-height: 170px; resize: vertical;
@@ -151,6 +152,10 @@
         </div>
       </div>
       <div>
+        <label for="thinkingSelect">Poziom myślenia</label>
+        <select id="thinkingSelect"></select>
+      </div>
+      <div>
         <label for="horizonSelect">Horyzont prognozy</label>
         <select id="horizonSelect">
           <option value="1">1 dzień (1d)</option>
@@ -164,15 +169,15 @@
         </select>
       </div>
       <div>
-        <label for="macroNote">Dodatkowa notatka makro (opcj.)</label>
-        <input id="macroNote" type="text" placeholder="np. posiedzenie Fed, sezon wyników">
+        <label for="macroNote">Notatka makro (opcj.)</label>
+        <input id="macroNote" type="text" placeholder="np. Fed, wyniki">
       </div>
       <div>
         <label for="filingsInput">Filingi</label>
         <input id="filingsInput" type="number" min="1" max="20" value="5">
       </div>
       <div>
-        <label for="form4Input">Form 4 (d)</label>
+        <label for="form4Input">Form 4</label>
         <input id="form4Input" type="number" min="7" max="180" value="60">
       </div>
       <div>
@@ -307,7 +312,7 @@
           </select>
         </div>
         <div>
-          <label for="filterModel">Filtr modelu (porównanie)</label>
+          <label for="filterModel">Filtr modelu (z poziomem myślenia)</label>
           <select id="filterModel">
             <option value="">Wszystkie</option>
           </select>
@@ -375,15 +380,19 @@
     <div class="panel">
       <h3 style="margin:0 0 6px;font-size:15px;">2. Audyt wybranego raportu przez Gemini API</h3>
       <div class="muted" style="margin-bottom:10px;">
-        Lista modeli pobiera się automatycznie z Google Gemini API (jak w głównym panelu). Wynik audytu pojawi się poniżej, a JSON automatycznie wstawi się do sekcji 3 do Twojej weryfikacji przed zapisem.
+        Lista modeli i dostępnych poziomów myślenia dopasowuje się automatycznie. Wynik audytu pojawi się poniżej, a JSON wstawi się do sekcji 3 z pełną nazwą <code>audit:&lt;model&gt;@&lt;poziom&gt;</code>.
       </div>
       <div class="filter-row">
-        <div style="flex:1;min-width:280px;">
+        <div style="flex:1.5;min-width:260px;">
           <label for="reviewModelSelect">Model recenzenta (API)</label>
           <div class="model-row">
             <select id="reviewModelSelect"></select>
             <button type="button" id="refreshReviewModelsBtn" title="Pobierz aktualną listę modeli z API">Odśwież</button>
           </div>
+        </div>
+        <div style="min-width:170px;">
+          <label for="reviewThinkingSelect">Poziom myślenia</label>
+          <select id="reviewThinkingSelect"></select>
         </div>
         <div>
           <button type="button" class="primary" id="runApiReviewBtn">🤖 Wykonaj audyt przez API</button>
@@ -398,7 +407,7 @@
     <div class="panel">
       <h3 style="margin:0 0 6px;font-size:15px;">3. Aktualizacja prognoz (JSON z audytu API lub wklejony ręcznie)</h3>
       <div class="muted" style="margin-bottom:10px;">
-        Zapisuje <strong>nowe, osobne pliki prognoz</strong> z oznaczeniem <code>audit:&lt;model&gt;</code> (dziedzicząc cenę wejścia i termin z oryginalnego biegu), bez nadpisywania wyników modelu bazowego.
+        Zapisuje <strong>nowe, osobne pliki prognoz</strong> z oznaczeniem <code>audit:&lt;model&gt;@&lt;poziom&gt;</code> (dziedzicząc cenę wejścia i termin z oryginalnego biegu), bez nadpisywania wyników modelu bazowego.
       </div>
       <textarea id="auditInput" placeholder='{"source_model":"audit:gemini-review","run_date":"2026-12-22","horizon_days":28,"updates":[{"ticker":"VST","prob_up":0.565,"confidence":"medium","summary":"..."}]}'></textarea>
       <div class="row-actions">
@@ -422,6 +431,7 @@ const state = {
   pollTimer: null,
   lastSeq: -1,
   modelsLoaded: false,
+  modelsById: {},
   horizonLoaded: false,
   logsForced: false,
   currentReviewText: ''
@@ -480,7 +490,43 @@ async function api(url, opts = {}) {
   return json;
 }
 
-function populateModels(models, preferred) {
+function syncThinkingSelect(modelSelectId, thinkingSelectId, storageKey) {
+  const mId = document.getElementById(modelSelectId).value;
+  const tSel = document.getElementById(thinkingSelectId);
+  const meta = state.modelsById[mId];
+  const levels = (meta && meta.thinking_levels) ? meta.thinking_levels : [];
+  const defLevel = (meta && meta.default_thinking) ? meta.default_thinking : '';
+
+  if (!levels.length) {
+    tSel.innerHTML = '<option value="">Brak / stały</option>';
+    tSel.value = '';
+    tSel.disabled = true;
+    return;
+  }
+
+  let saved = '';
+  try { saved = localStorage.getItem(storageKey) || ''; } catch {}
+  const prev = tSel.value || saved;
+
+  const opts = [`<option value="">Domyślny (${esc(defLevel)})</option>`];
+  for (const lv of levels) {
+    opts.push(`<option value="${esc(lv)}">${esc(lv)}</option>`);
+  }
+  tSel.innerHTML = opts.join('');
+  tSel.disabled = false;
+
+  if (prev && levels.includes(prev)) {
+    tSel.value = prev;
+  } else {
+    tSel.value = '';
+  }
+}
+
+function populateModels(models, preferred, defaultThinking) {
+  state.modelsById = {};
+  for (const m of models) {
+    state.modelsById[m.id] = m;
+  }
   const optsHTML = models.map(m => `<option value="${esc(m.id)}">${esc(m.label || m.id)}</option>`).join('');
 
   // Main scanner model dropdown
@@ -492,7 +538,7 @@ function populateModels(models, preferred) {
   if (models.some(m => m.id === prevMain)) mainSel.value = prevMain;
   else if (preferred && models.some(m => m.id === preferred)) mainSel.value = preferred;
 
-  // Reviewer API model dropdown (defaults to stronger model when available)
+  // Reviewer API model dropdown
   const revSel = document.getElementById('reviewModelSelect');
   let savedRev = '';
   try { savedRev = localStorage.getItem('akcje_review_model') || ''; } catch {}
@@ -501,10 +547,21 @@ function populateModels(models, preferred) {
   if (prevRev && models.some(m => m.id === prevRev)) {
     revSel.value = prevRev;
   } else {
-    const pickOrder = ['gemini-3.8-flash', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', preferred || 'gemini-3.5-flash-lite'];
+    const pickOrder = ['gemini-3.8-flash', 'gemini-helium', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', preferred || 'gemini-3.5-flash-lite'];
     const best = pickOrder.find(id => models.some(m => m.id === id));
     if (best) revSel.value = best;
   }
+
+  if (defaultThinking) {
+    try {
+      if (!localStorage.getItem('akcje_thinking')) {
+        document.getElementById('thinkingSelect').value = defaultThinking.toUpperCase();
+      }
+    } catch {}
+  }
+
+  syncThinkingSelect('modelSelect', 'thinkingSelect', 'akcje_thinking');
+  syncThinkingSelect('reviewModelSelect', 'reviewThinkingSelect', 'akcje_review_thinking');
 }
 
 async function refreshModelsFromAPI(silent = false) {
@@ -514,7 +571,7 @@ async function refreshModelsFromAPI(silent = false) {
   b2.disabled = true;
   try {
     const res = await api('/api/models');
-    populateModels(res.models || [], state.data?.default_model);
+    populateModels(res.models || [], state.data?.default_model, '');
     if (!silent) {
       showNotice(res.message || 'Odświeżono listę modeli.', res.source === 'api' ? 'ok' : '');
     }
@@ -927,7 +984,7 @@ async function loadState() {
   state.data = d;
   state.lastSeq = d.run_seq;
   if (!state.modelsLoaded) {
-    populateModels(d.models || [], d.default_model);
+    populateModels(d.models || [], d.default_model, d.default_thinking || '');
     state.modelsLoaded = true;
     if (d.has_gemini_key) {
       refreshModelsFromAPI(true);
@@ -966,9 +1023,17 @@ document.querySelectorAll('.tab').forEach(tab => {
 
 document.getElementById('modelSelect').addEventListener('change', e => {
   try { localStorage.setItem('akcje_model', e.target.value); } catch {}
+  syncThinkingSelect('modelSelect', 'thinkingSelect', 'akcje_thinking');
+});
+document.getElementById('thinkingSelect').addEventListener('change', e => {
+  try { localStorage.setItem('akcje_thinking', e.target.value); } catch {}
 });
 document.getElementById('reviewModelSelect').addEventListener('change', e => {
   try { localStorage.setItem('akcje_review_model', e.target.value); } catch {}
+  syncThinkingSelect('reviewModelSelect', 'reviewThinkingSelect', 'akcje_review_thinking');
+});
+document.getElementById('reviewThinkingSelect').addEventListener('change', e => {
+  try { localStorage.setItem('akcje_review_thinking', e.target.value); } catch {}
 });
 document.getElementById('horizonSelect').addEventListener('change', e => {
   try { localStorage.setItem('akcje_horizon', e.target.value); } catch {}
@@ -994,6 +1059,7 @@ document.getElementById('copyReviewBtn').addEventListener('click', async () => {
 document.getElementById('runApiReviewBtn').addEventListener('click', async () => {
   const file = document.getElementById('reviewSelect').value;
   const model = document.getElementById('reviewModelSelect').value;
+  const thinking_level = document.getElementById('reviewThinkingSelect').value;
   const statusEl = document.getElementById('apiReviewStatus');
   const outEl = document.getElementById('apiReviewOutput');
   if (!file) { showNotice('Najpierw wybierz plik raportu.', 'err'); return; }
@@ -1002,14 +1068,14 @@ document.getElementById('runApiReviewBtn').addEventListener('click', async () =>
   const btn = document.getElementById('runApiReviewBtn');
   btn.disabled = true;
   btn.textContent = '⏳ Trwa audyt API...';
-  statusEl.textContent = `Wysyłam ${file} do ${model}...`;
+  statusEl.textContent = `Wysyłam ${file} do ${model}${thinking_level ? '@' + thinking_level.toLowerCase() : ''}...`;
   showNotice('');
 
   try {
     const res = await api('/api/review/run', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({file, model})
+      body: JSON.stringify({file, model, thinking_level})
     });
     outEl.textContent = res.audit_markdown || '(brak opisu)';
     outEl.style.display = 'block';
@@ -1069,6 +1135,7 @@ document.getElementById('runBtn').addEventListener('click', async () => {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({
         model: document.getElementById('modelSelect').value,
+        thinking_level: document.getElementById('thinkingSelect').value,
         horizon_days: parseInt(document.getElementById('horizonSelect').value, 10) || 28,
         macro_note: document.getElementById('macroNote').value.trim(),
         filings: parseInt(document.getElementById('filingsInput').value, 10) || 5,

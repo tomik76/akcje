@@ -44,8 +44,8 @@
       background: var(--card); border: 1px solid var(--border);
       border-radius: 12px; padding: 14px 16px; margin-bottom: 14px;
     }
-    .controls { display: grid; grid-template-columns: 1.7fr 150px 136px 1.3fr repeat(3, 74px); gap: 10px; align-items: end; }
-    @media (max-width: 1120px) { .controls { grid-template-columns: 1fr 1fr; } }
+    .controls { display: grid; grid-template-columns: repeat(4, minmax(150px, 1fr)); gap: 10px; align-items: end; }
+    @media (max-width: 900px) { .controls { grid-template-columns: 1fr 1fr; } }
     label { display: block; font-size: 11px; color: var(--muted); margin-bottom: 4px; text-transform: uppercase; letter-spacing: .4px; }
     input, select, textarea {
       width: 100%; background: var(--card2); color: var(--text);
@@ -79,6 +79,15 @@
     #notice { display: none; padding: 10px 14px; border-radius: 8px; font-size: 13px; margin-bottom: 12px; border: 1px solid var(--border); background: var(--card2); }
     #notice.err { border-color: #7f2929; background: #2b1414; color: #fecaca; }
     #notice.ok { border-color: #1f5c37; background: #102619; color: #bbf7d0; }
+    #fallbackCard {
+      display: none; border-color: #b45309; background: #261a08; color: #fde68a;
+    }
+    #fallbackCard h3 { margin: 0 0 6px; font-size: 15px; color: #fcd34d; }
+    #fallbackCard .err-snippet {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;
+      background: #140d04; border: 1px solid #6b4e16; border-radius: 6px; padding: 8px; margin: 8px 0;
+      color: #fecaca; white-space: pre-wrap; word-break: break-word;
+    }
     .logs, .md-preview {
       background: #0b0f14; border: 1px solid var(--border); border-radius: 8px;
       padding: 12px 14px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -142,6 +151,17 @@
 
   <div id="notice"></div>
 
+  <div id="fallbackCard" class="panel">
+    <h3>⚠️ Model AI zwrócił błąd — czy spróbować inny model?</h3>
+    <div id="fallbackText" style="font-size:13px;"></div>
+    <div class="err-snippet" id="fallbackErr"></div>
+    <div class="muted">Dane SEC, Form 4, newsy i ceny są już pobrane w pamięci — ponowione zostanie wyłącznie samo zapytanie do AI.</div>
+    <div class="row-actions">
+      <button type="button" class="primary" id="fallbackAcceptBtn">✓ Tak, spróbuj kolejny model</button>
+      <button type="button" id="fallbackRejectBtn">✕ Nie, zapisz bez LLM</button>
+    </div>
+  </div>
+
   <div class="panel">
     <div class="controls">
       <div>
@@ -169,6 +189,13 @@
         </select>
       </div>
       <div>
+        <label for="modeSelect">Tryb LLM</label>
+        <select id="modeSelect">
+          <option value="batch" selected>Batch (1 req — oszczędza RPD)</option>
+          <option value="single">Per spółka (osobne req)</option>
+        </select>
+      </div>
+      <div>
         <label for="macroNote">Notatka makro (opcj.)</label>
         <input id="macroNote" type="text" placeholder="np. Fed, wyniki">
       </div>
@@ -177,7 +204,7 @@
         <input id="filingsInput" type="number" min="1" max="20" value="5">
       </div>
       <div>
-        <label for="form4Input">Form 4</label>
+        <label for="form4Input">Form 4 (dni)</label>
         <input id="form4Input" type="number" min="7" max="180" value="60">
       </div>
       <div>
@@ -434,7 +461,8 @@ const state = {
   modelsById: {},
   horizonLoaded: false,
   logsForced: false,
-  currentReviewText: ''
+  currentReviewText: '',
+  activeFallbackId: null
 };
 
 function esc(v) {
@@ -490,6 +518,42 @@ async function api(url, opts = {}) {
   return json;
 }
 
+function renderFallbackPrompt(pf) {
+  const card = document.getElementById('fallbackCard');
+  if (!pf) {
+    card.style.display = 'none';
+    state.activeFallbackId = null;
+    return;
+  }
+  if (state.activeFallbackId === pf.id) {
+    card.style.display = 'block';
+    return;
+  }
+  state.activeFallbackId = pf.id;
+  document.getElementById('fallbackText').innerHTML =
+    `Model <strong>${esc(pf.failed_model)}</strong> nie odpowiedział. Czy spróbować kolejny model: <strong>${esc(pf.next_model)}</strong>?`;
+  document.getElementById('fallbackErr').textContent = pf.error || '';
+  document.getElementById('fallbackAcceptBtn').textContent = `✓ Tak, spróbuj ${pf.next_model}`;
+  document.getElementById('fallbackAcceptBtn').disabled = false;
+  document.getElementById('fallbackRejectBtn').disabled = false;
+  card.style.display = 'block';
+}
+
+async function sendFallbackDecision(accept) {
+  document.getElementById('fallbackAcceptBtn').disabled = true;
+  document.getElementById('fallbackRejectBtn').disabled = true;
+  try {
+    await api('/api/fallback/decide', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({accept})
+    });
+    renderFallbackPrompt(null);
+  } catch (e) {
+    showNotice(e.message, 'err');
+  }
+}
+
 function syncThinkingSelect(modelSelectId, thinkingSelectId, storageKey) {
   const mId = document.getElementById(modelSelectId).value;
   const tSel = document.getElementById(thinkingSelectId);
@@ -529,7 +593,6 @@ function populateModels(models, preferred, defaultThinking) {
   }
   const optsHTML = models.map(m => `<option value="${esc(m.id)}">${esc(m.label || m.id)}</option>`).join('');
 
-  // Main scanner model dropdown
   const mainSel = document.getElementById('modelSelect');
   let savedMain = '';
   try { savedMain = localStorage.getItem('akcje_model') || ''; } catch {}
@@ -538,7 +601,6 @@ function populateModels(models, preferred, defaultThinking) {
   if (models.some(m => m.id === prevMain)) mainSel.value = prevMain;
   else if (preferred && models.some(m => m.id === preferred)) mainSel.value = preferred;
 
-  // Reviewer API model dropdown
   const revSel = document.getElementById('reviewModelSelect');
   let savedRev = '';
   try { savedRev = localStorage.getItem('akcje_review_model') || ''; } catch {}
@@ -547,7 +609,7 @@ function populateModels(models, preferred, defaultThinking) {
   if (prevRev && models.some(m => m.id === prevRev)) {
     revSel.value = prevRev;
   } else {
-    const pickOrder = ['gemini-3.8-flash', 'gemini-helium', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', preferred || 'gemini-3.5-flash-lite'];
+    const pickOrder = ['gemini-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite'];
     const best = pickOrder.find(id => models.some(m => m.id === id));
     if (best) revSel.value = best;
   }
@@ -720,7 +782,7 @@ function renderDetail(r) {
     ? `Okres: ${esc(f.period_end)} | Przychody: <strong>${esc(fmtUSD(f.revenue))}</strong> (${f.revenue_yoy_pct >= 0 ? '+' : ''}${Number(f.revenue_yoy_pct).toFixed(1)}% r/r) | Marża op.: <strong>${Number(f.operating_margin).toFixed(1)}%</strong> | EPS: <strong>$${Number(f.diluted_eps).toFixed(2)}</strong> | Gotówka: ${esc(fmtUSD(f.cash_and_equiv))} | Dług: ${esc(fmtUSD(f.long_term_debt))}`
     : 'Brak danych kwartalnych XBRL.';
 
-  const drivers = (r.forecast.key_drivers || []).map(x => `<li>${esc(x)}</li>`).join('') || '<li class="muted">Brak</li>';
+  const drivers = (r.forecast.key_drivers || []).map(x => `<li>${esc(x)}</li>`).join('') || '<li class="muted">Brak wyraźnych czynników wzrostu</li>';
   const risks = (r.forecast.key_risks || []).map(x => `<li>${esc(x)}</li>`).join('') || '<li class="muted">Brak</li>';
 
   const filings = (r.latest_filings || []).map(fl => {
@@ -961,10 +1023,12 @@ function startPolling() {
     try {
       const st = await api('/api/status');
       renderLogs(st.logs, st.running);
+      renderFallbackPrompt(st.pending_fallback || null);
       setRunningUI(st.running);
       if (!st.running) {
         clearInterval(state.pollTimer);
         state.pollTimer = null;
+        renderFallbackPrompt(null);
         if (st.last_error) {
           showNotice('Błąd analizy: ' + st.last_error, 'err');
         } else if (st.run_seq !== state.lastSeq) {
@@ -976,7 +1040,7 @@ function startPolling() {
         await loadReviews();
       }
     } catch {}
-  }, 1500);
+  }, 1200);
 }
 
 async function loadState() {
@@ -992,6 +1056,12 @@ async function loadState() {
   }
   if (!state.horizonLoaded) {
     populateHorizons(d.horizons || [], d.default_horizon);
+    try {
+      const savedMode = localStorage.getItem('akcje_mode');
+      if (savedMode === 'batch' || savedMode === 'single') {
+        document.getElementById('modeSelect').value = savedMode;
+      }
+    } catch {}
     state.horizonLoaded = true;
   }
   document.getElementById('dirInfo').textContent = `Folder: ${d.predictions_dir || 'data/predictions'}`;
@@ -1001,6 +1071,7 @@ async function loadState() {
   renderRanking(d);
   renderWatchlist(d.watchlist);
   renderLogs(d.logs, d.running);
+  renderFallbackPrompt(d.pending_fallback || null);
   setRunningUI(d.running);
   if (d.running) startPolling();
 }
@@ -1021,6 +1092,9 @@ document.querySelectorAll('.tab').forEach(tab => {
   });
 });
 
+document.getElementById('fallbackAcceptBtn').addEventListener('click', () => sendFallbackDecision(true));
+document.getElementById('fallbackRejectBtn').addEventListener('click', () => sendFallbackDecision(false));
+
 document.getElementById('modelSelect').addEventListener('change', e => {
   try { localStorage.setItem('akcje_model', e.target.value); } catch {}
   syncThinkingSelect('modelSelect', 'thinkingSelect', 'akcje_thinking');
@@ -1037,6 +1111,9 @@ document.getElementById('reviewThinkingSelect').addEventListener('change', e => 
 });
 document.getElementById('horizonSelect').addEventListener('change', e => {
   try { localStorage.setItem('akcje_horizon', e.target.value); } catch {}
+});
+document.getElementById('modeSelect').addEventListener('change', e => {
+  try { localStorage.setItem('akcje_mode', e.target.value); } catch {}
 });
 document.getElementById('filterHorizon').addEventListener('change', renderLedgerView);
 document.getElementById('filterModel').addEventListener('change', renderLedgerView);
@@ -1136,6 +1213,7 @@ document.getElementById('runBtn').addEventListener('click', async () => {
       body: JSON.stringify({
         model: document.getElementById('modelSelect').value,
         thinking_level: document.getElementById('thinkingSelect').value,
+        batch_mode: document.getElementById('modeSelect').value === 'batch',
         horizon_days: parseInt(document.getElementById('horizonSelect').value, 10) || 28,
         macro_note: document.getElementById('macroNote').value.trim(),
         filings: parseInt(document.getElementById('filingsInput').value, 10) || 5,

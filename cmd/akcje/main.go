@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"flag"
 	"fmt"
@@ -31,6 +32,7 @@ func run() error {
 	userAgent := flag.String("user-agent", "", "SEC EDGAR User-Agent header (or set SEC_USER_AGENT env var)")
 	model := flag.String("model", "", "Gemini model ID (default: gemini-3.5-flash-lite, or GEMINI_MODEL env var)")
 	thinkingLevel := flag.String("thinking", "", "Gemini thinking level (model-dependent: MINIMAL, LOW, MEDIUM, HIGH, XHIGH; empty = model default)")
+	batchMode := flag.Bool("batch", true, "evaluate all companies in a single LLM request (saves RPD quota)")
 	macroNote := flag.String("macro", "", "optional extra macro note appended to live FRED indicators")
 	horizonDays := flag.Int("horizon", 28, "forecast horizon in calendar days: 1, 2, 3, 4, 7, 14, 28, or 56")
 	limit := flag.Int("limit", 0, "max companies to scan in CLI mode (0 = all)")
@@ -107,8 +109,23 @@ func run() error {
 		return nil
 	}
 
-	// Mode 3: standard CLI run.
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	// Mode 3: standard CLI run with interactive stdin fallback prompt.
+	reader := bufio.NewReader(os.Stdin)
+	promptCLI := func(_ context.Context, failedModel, errMsg, nextDisplay string) bool {
+		if len(errMsg) > 260 {
+			errMsg = errMsg[:260] + "..."
+		}
+		fmt.Fprintf(os.Stderr, "\n[!] Model %s nie odpowiedział:\n    %s\n", failedModel, errMsg)
+		fmt.Fprintf(os.Stderr, "    Czy spróbować %s? [t/N]: ", nextDisplay)
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return false
+		}
+		ans := strings.ToLower(strings.TrimSpace(line))
+		return ans == "t" || ans == "tak" || ans == "y" || ans == "yes"
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
 
 	res, err := agent.Run(ctx, agent.Options{
@@ -117,6 +134,7 @@ func run() error {
 		APIKey:         apiKey,
 		Model:          chosenModel,
 		ThinkingLevel:  *thinkingLevel,
+		BatchMode:      *batchMode,
 		MacroNote:      *macroNote,
 		HorizonDays:    normDays,
 		Limit:          *limit,
@@ -126,6 +144,7 @@ func run() error {
 		PredictionsDir: *predictionsDir,
 		ReportsDir:     *reportsDir,
 		OutPath:        *outPath,
+		PromptFallback: promptCLI,
 	}, func(msg string) {
 		fmt.Println(msg)
 	})

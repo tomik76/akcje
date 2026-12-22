@@ -39,23 +39,34 @@ type Config struct {
 	DefaultHorizon  int
 }
 
+// FallbackPrompt holds an active question waiting for user approval to switch models.
+type FallbackPrompt struct {
+	ID          int    `json:"id"`
+	FailedModel string `json:"failed_model"`
+	Error       string `json:"error"`
+	NextModel   string `json:"next_model"`
+}
+
 // Server serves the embedded dashboard and JSON API on localhost.
 type Server struct {
 	cfg    Config
 	market *collector.MarketClient
 
-	mu           sync.Mutex
-	running      bool
-	runSeq       int
-	lastErr      string
-	logs         []string
-	results      []models.AnalysisResult
-	prices       map[string]*collector.PriceSnapshot
-	worldNews    []models.SourceDocument
-	marketCtx    models.MarketContext
-	modelUsed    string
-	horizonLabel string
-	lastReview   string
+	mu              sync.Mutex
+	running         bool
+	runSeq          int
+	lastErr         string
+	logs            []string
+	results         []models.AnalysisResult
+	prices          map[string]*collector.PriceSnapshot
+	worldNews       []models.SourceDocument
+	marketCtx       models.MarketContext
+	modelUsed       string
+	horizonLabel    string
+	lastReview      string
+	fallbackSeq     int
+	pendingFallback *FallbackPrompt
+	fallbackCh      chan bool
 }
 
 // NewServer constructs a Server and preloads the latest saved JSON snapshot if present.
@@ -113,6 +124,7 @@ func (s *Server) ListenAndServe() error {
 	mux.HandleFunc("POST /api/watchlist/add", s.handleWatchlistAdd)
 	mux.HandleFunc("POST /api/watchlist/remove", s.handleWatchlistRemove)
 	mux.HandleFunc("POST /api/run", s.handleRun)
+	mux.HandleFunc("POST /api/fallback/decide", s.handleFallbackDecide)
 	mux.HandleFunc("GET /api/ledger", s.handleLedger)
 	mux.HandleFunc("GET /api/prediction", s.handlePredictionFile)
 	mux.HandleFunc("POST /api/predictions/apply-audit", s.handleApplyAudit)
@@ -163,6 +175,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	modelUsed := s.modelUsed
 	hLabel := s.horizonLabel
 	lastReview := s.lastReview
+	pending := s.pendingFallback
 	s.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -188,6 +201,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		"run_seq":          runSeq,
 		"last_error":       lastErr,
 		"logs":             logs,
+		"pending_fallback": pending,
 	})
 }
 
@@ -197,14 +211,43 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	runSeq := s.runSeq
 	lastErr := s.lastErr
 	logs := append([]string(nil), s.logs...)
+	pending := s.pendingFallback
 	s.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"running":    running,
-		"run_seq":    runSeq,
-		"last_error": lastErr,
-		"logs":       logs,
+		"running":          running,
+		"run_seq":          runSeq,
+		"last_error":       lastErr,
+		"logs":             logs,
+		"pending_fallback": pending,
 	})
+}
+
+func (s *Server) handleFallbackDecide(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Accept bool `json:"accept"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<16)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Nieprawidłowe dane JSON.")
+		return
+	}
+
+	s.mu.Lock()
+	ch := s.fallbackCh
+	s.pendingFallback = nil
+	s.fallbackCh = nil
+	s.mu.Unlock()
+
+	if ch == nil {
+		writeError(w, http.StatusConflict, "Brak aktywnego pytania o zmianę modelu.")
+		return
+	}
+	select {
+	case ch <- req.Accept:
+	default:
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"accepted": req.Accept})
 }
 
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
@@ -351,6 +394,7 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Model         string `json:"model"`
 		ThinkingLevel string `json:"thinking_level"`
+		BatchMode     *bool  `json:"batch_mode"`
 		HorizonDays   int    `json:"horizon_days"`
 		MacroNote     string `json:"macro_note"`
 		Filings       int    `json:"filings"`
@@ -372,6 +416,10 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 	if chosenModel == "" {
 		chosenModel = s.cfg.DefaultModel
 	}
+	batch := true
+	if req.BatchMode != nil {
+		batch = *req.BatchMode
+	}
 	normDays, _, _ := scoring.NormalizeHorizon(req.HorizonDays)
 
 	s.mu.Lock()
@@ -382,6 +430,8 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 	}
 	s.running = true
 	s.lastErr = ""
+	s.pendingFallback = nil
+	s.fallbackCh = nil
 	s.logs = []string{"Rozpoczynam analizę..."}
 	s.runSeq++
 	s.mu.Unlock()
@@ -392,6 +442,7 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 		APIKey:         s.cfg.APIKey,
 		Model:          chosenModel,
 		ThinkingLevel:  req.ThinkingLevel,
+		BatchMode:      batch,
 		MacroNote:      req.MacroNote,
 		HorizonDays:    normDays,
 		FilingsPerCo:   req.Filings,
@@ -400,13 +451,53 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 		PredictionsDir: s.cfg.PredictionsDir,
 		ReportsDir:     s.cfg.ReportsDir,
 		OutPath:        s.cfg.OutPath,
+		PromptFallback: s.askUserFallback,
 	})
 
 	writeJSON(w, http.StatusAccepted, map[string]any{"status": "started"})
 }
 
+func (s *Server) askUserFallback(ctx context.Context, failedModel, errMsg, nextDisplayModel string) bool {
+	ch := make(chan bool, 1)
+	s.mu.Lock()
+	s.fallbackSeq++
+	s.pendingFallback = &FallbackPrompt{
+		ID:          s.fallbackSeq,
+		FailedModel: failedModel,
+		Error:       truncateRunes(errMsg, 260),
+		NextModel:   nextDisplayModel,
+	}
+	s.fallbackCh = ch
+	s.logs = append(s.logs, fmt.Sprintf("%s  [DECYZJA] %s zawiódł — czekam na wybór, czy spróbować %s...",
+		time.Now().Format("15:04:05"), failedModel, nextDisplayModel))
+	s.mu.Unlock()
+
+	timer := time.NewTimer(5 * time.Minute)
+	defer timer.Stop()
+
+	select {
+	case accept := <-ch:
+		return accept
+	case <-timer.C:
+		s.clearPendingFallback(ch)
+		return false
+	case <-ctx.Done():
+		s.clearPendingFallback(ch)
+		return false
+	}
+}
+
+func (s *Server) clearPendingFallback(ch chan bool) {
+	s.mu.Lock()
+	if s.fallbackCh == ch {
+		s.pendingFallback = nil
+		s.fallbackCh = nil
+	}
+	s.mu.Unlock()
+}
+
 func (s *Server) executeRun(opts agent.Options) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
 
 	appendLog := func(line string) {
@@ -424,6 +515,8 @@ func (s *Server) executeRun(opts agent.Options) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.running = false
+	s.pendingFallback = nil
+	s.fallbackCh = nil
 	s.runSeq++
 	if err != nil {
 		s.lastErr = err.Error()
@@ -800,6 +893,14 @@ func (s *Server) handleGrade(w http.ResponseWriter, r *http.Request) {
 		"records": recs,
 		"dir":     s.cfg.PredictionsDir,
 	})
+}
+
+func truncateRunes(s string, max int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= max {
+		return string(r)
+	}
+	return string(r[:max]) + "..."
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

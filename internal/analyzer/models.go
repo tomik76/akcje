@@ -19,19 +19,55 @@ type ModelOption struct {
 	DefaultThinking string   `json:"default_thinking,omitempty"`
 }
 
+// FallbackTarget describes a model and its highest valid thinking level for interactive fallback.
+type FallbackTarget struct {
+	Model         string
+	ThinkingLevel string
+}
+
+// FallbackChain defines the user-requested fallback order with highest thinking levels:
+// gemini-helium@xhigh -> gemini-4-hydrogen@xhigh -> gemini-3.8-flash@high -> gemini-3.5-flash-lite@high.
+func FallbackChain() []FallbackTarget {
+	return []FallbackTarget{
+		{Model: "gemini-helium", ThinkingLevel: "XHIGH"},
+		{Model: "gemini-4-hydrogen", ThinkingLevel: "XHIGH"},
+		{Model: "gemini-3.8-flash", ThinkingLevel: "HIGH"},
+		{Model: "gemini-3.5-flash-lite", ThinkingLevel: "HIGH"},
+	}
+}
+
+// NextFallback returns the next untried model after currentModel along FallbackChain.
+func NextFallback(currentModel string, tried map[string]bool) (FallbackTarget, bool) {
+	chain := FallbackChain()
+	low := strings.ToLower(strings.TrimSpace(currentModel))
+	startIdx := 0
+	for i, item := range chain {
+		if strings.HasPrefix(low, item.Model) || (item.Model == "gemini-helium" && strings.HasPrefix(low, "gemini-4-helium")) {
+			startIdx = i + 1
+			break
+		}
+	}
+	for i := startIdx; i < len(chain); i++ {
+		if !tried[chain[i].Model] {
+			return chain[i], true
+		}
+	}
+	return FallbackTarget{}, false
+}
+
 // ThinkingSpecForModel returns the valid thinkingLevel values and server default
 // for a given Gemini model ID (nil slice means do not send thinkingConfig).
 func ThinkingSpecForModel(modelID string) ([]string, string) {
 	low := strings.ToLower(strings.TrimSpace(modelID))
 	switch {
+	case strings.HasPrefix(low, "gemini-helium"), strings.HasPrefix(low, "gemini-4-helium"):
+		return []string{"MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"}, "HIGH"
 	case strings.HasPrefix(low, "gemini-4-carbon"):
 		return []string{"LOW", "MEDIUM", "HIGH"}, "MEDIUM"
 	case strings.HasPrefix(low, "gemini-4-neon"):
 		return []string{"LOW", "MEDIUM", "HIGH", "XHIGH"}, "HIGH"
 	case strings.HasPrefix(low, "gemini-4-hydrogen"):
 		return []string{"LOW", "MEDIUM", "HIGH", "XHIGH"}, "HIGH"
-	case strings.HasPrefix(low, "gemini-helium"):
-		return []string{"MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"}, "HIGH"
 	case strings.HasPrefix(low, "gemini-3.8-flash"):
 		return []string{"LOW", "MEDIUM", "HIGH"}, "MEDIUM"
 	case strings.HasPrefix(low, "gemini-3.6-flash"):
@@ -54,9 +90,6 @@ func ThinkingSpecForModel(modelID string) ([]string, string) {
 }
 
 // NormalizeThinkingLevel validates requested against modelID's supported levels.
-// It returns:
-//   - sendLevel: exact uppercase enum to send in thinkingConfig.thinkingLevel ("" = omit and use server default)
-//   - effectiveLabel: lowercase label recorded with the model name ("" if model has no thinkingLevel spec)
 func NormalizeThinkingLevel(modelID, requested string) (sendLevel string, effectiveLabel string) {
 	levels, def := ThinkingSpecForModel(modelID)
 	if len(levels) == 0 {
@@ -71,7 +104,6 @@ func NormalizeThinkingLevel(modelID, requested string) (sendLevel string, effect
 			return lv, strings.ToLower(lv)
 		}
 	}
-	// Never send an unsupported level (avoids HTTP 400).
 	return "", strings.ToLower(def)
 }
 

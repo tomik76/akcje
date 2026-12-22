@@ -22,13 +22,19 @@ const (
 	maxLLMRespBytes = 2 << 20
 )
 
-var reRetryDelay = regexp.MustCompile(`"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"`)
+var (
+	reRetryDelay = regexp.MustCompile(`"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"`)
+	reRetryHours = regexp.MustCompile(`(?i)please retry in\s+\d+h`)
+)
 
 const systemPrompt = `You are a disciplined equity research analyst evaluating US-listed stocks for the requested time horizon (from 1 day up to 8 weeks) using SEC filings, company news, global geopolitical/conflict headlines, and macro context.
 Rules:
 - Base your assessment strictly on the provided SEC financials, Form 4 insider activity, filing items/text, company news, global world/geopolitical headlines, and macro indicators.
-- Explicitly consider whether wars, sanctions, tariffs, export controls, energy shocks, or central bank moves affect this company's sector, supply chain, or valuation.
-- Calibrate your reasoning to the requested horizon (short horizons emphasize immediate catalysts, news momentum, geopolitics, and macro; longer horizons emphasize earnings/fundamentals and filings).
+- Explicitly consider whether wars, sanctions, tariffs, export controls, energy shocks, or central bank moves affect each company's sector, supply chain, or valuation.
+- Calibrate to the horizon: for 1d-2d horizons, DO NOT let historical quarterly revenue growth override immediate legislative, governance, or geopolitical shocks.
+- Account for thin holiday trading sessions (e.g., Dec 24 early close, year-end) and compare news tone against the actual 4W/intraday price move (watch for sell-the-news or oversold bounces).
+- If recent 8-K filings include Item 2.01 (completed acquisition) dated after the XBRL period end, treat XBRL cash and debt figures as potentially pre-deal and stale.
+- STRICT: key_drivers must contain ONLY genuinely bullish/positive factors. If there are fewer than 3 or none, return 0-2 items (or []) — NEVER place bearish catalysts, selloffs, or regulatory restrictions inside key_drivers.
 - Treat missing or stale data conservatively (keep scores near 50 when evidence is weak or ambiguous).
 - Be concise and avoid hype. Never claim certainty about price moves.
 - Scores must be between 0 (very bearish) and 100 (very bullish), where 50 is neutral.`
@@ -58,12 +64,12 @@ type Signal struct {
 }
 
 // Client calls the Gemini generateContent REST API with RPM pacing, thinkingLevel control,
-// and structured JSON output.
+// smart 503 waiting, hard-quota detection, and batch/per-company structured JSON output.
 type Client struct {
 	apiKey            string
 	model             string
-	thinkingLevel     string // uppercase enum to send ("" = omit and use server default)
-	effectiveThinking string // lowercase label recorded in reports/predictions
+	thinkingLevel     string
+	effectiveThinking string
 	httpClient        *http.Client
 	minDelay          time.Duration
 
@@ -92,13 +98,11 @@ func NewClientWithThinking(apiKey, model, thinkingLevel string) (*Client, error)
 		model:             m,
 		thinkingLevel:     sendLevel,
 		effectiveThinking: effLabel,
-		httpClient:        &http.Client{Timeout: 60 * time.Second},
+		httpClient:        &http.Client{Timeout: 120 * time.Second},
 		minDelay:          minDelayForModel(m),
 	}, nil
 }
 
-// minDelayForModel paces calls below Free-Tier RPM limits:
-// ~13.3 RPM for flash-lite (limit 15) and ~4.6 RPM for stronger models (limit 5).
 func minDelayForModel(model string) time.Duration {
 	if strings.Contains(strings.ToLower(model), "flash-lite") {
 		return 4500 * time.Millisecond
@@ -111,13 +115,12 @@ func (c *Client) Model() string {
 	return c.model
 }
 
-// ThinkingLevel returns the effective lowercase thinking level label (or "" if not applicable).
+// ThinkingLevel returns the effective lowercase thinking level label (or "" if none).
 func (c *Client) ThinkingLevel() string {
 	return c.effectiveThinking
 }
 
-// DisplayModel returns the model identifier annotated with its effective thinking level
-// (e.g. "gemini-3.5-flash-lite@high").
+// DisplayModel returns the model ID annotated with its effective thinking level.
 func (c *Client) DisplayModel() string {
 	return FormatModelWithThinking(c.model, c.effectiveThinking)
 }
@@ -161,7 +164,7 @@ type geminiResponse struct {
 	} `json:"error,omitempty"`
 }
 
-// AnalyzeCompany requests structured qualitative signals from Gemini.
+// AnalyzeCompany requests structured qualitative signals for a single issuer.
 func (c *Client) AnalyzeCompany(ctx context.Context, in CompanyInput) (*Signal, error) {
 	genCfg := geminiGenConfig{
 		ResponseMimeType: "application/json",
@@ -181,7 +184,6 @@ func (c *Client) AnalyzeCompany(ctx context.Context, in CompanyInput) (*Signal, 
 				Parts: []geminiPart{{Text: buildPrompt(in)}},
 			},
 		},
-		// Intentionally omit temperature, topP, topK, and penalties (not supported on gemini-3.5-flash-lite).
 		GenerationConfig: genCfg,
 	}
 
@@ -191,23 +193,15 @@ func (c *Client) AnalyzeCompany(ctx context.Context, in CompanyInput) (*Signal, 
 	}
 
 	url := fmt.Sprintf(endpointFmt, c.model)
-	respBytes, err := c.postWithRetry(ctx, url, body)
+	respBytes, err := c.postWithRetry(ctx, c.httpClient, url, body)
 	if err != nil {
 		return nil, err
 	}
 
-	var gResp geminiResponse
-	if err := json.Unmarshal(respBytes, &gResp); err != nil {
-		return nil, fmt.Errorf("decode Gemini response: %w", err)
+	rawJSON, err := extractCandidateText(respBytes, in.Company.Ticker)
+	if err != nil {
+		return nil, err
 	}
-	if gResp.Error != nil {
-		return nil, fmt.Errorf("Gemini API error %d: %s", gResp.Error.Code, gResp.Error.Message)
-	}
-	if len(gResp.Candidates) == 0 || len(gResp.Candidates[0].Content.Parts) == 0 {
-		return nil, fmt.Errorf("Gemini returned no candidates for %s", in.Company.Ticker)
-	}
-
-	rawJSON := strings.TrimSpace(gResp.Candidates[0].Content.Parts[0].Text)
 	var sig Signal
 	if err := json.Unmarshal([]byte(rawJSON), &sig); err != nil {
 		return nil, fmt.Errorf("parse Gemini JSON signal for %s: %w", in.Company.Ticker, err)
@@ -217,6 +211,105 @@ func (c *Client) AnalyzeCompany(ctx context.Context, in CompanyInput) (*Signal, 
 	sig.SentimentScore = clampScore(sig.SentimentScore)
 	sig.MacroFitScore = clampScore(sig.MacroFitScore)
 	return &sig, nil
+}
+
+type batchSignalItem struct {
+	Ticker         string   `json:"ticker"`
+	CatalystScore  float64  `json:"catalyst_score"`
+	SentimentScore float64  `json:"sentiment_score"`
+	MacroFitScore  float64  `json:"macro_fit_score"`
+	Summary        string   `json:"summary"`
+	KeyDrivers     []string `json:"key_drivers"`
+	KeyRisks       []string `json:"key_risks"`
+}
+
+type batchResponseJSON struct {
+	Signals []batchSignalItem `json:"signals"`
+}
+
+// AnalyzeBatch evaluates all companies in a single API call (1 RPD instead of N RPD),
+// giving cross-company awareness and avoiding RPM bottlenecks.
+func (c *Client) AnalyzeBatch(ctx context.Context, inputs []CompanyInput, asOfDate string, horizonDays int, globalMacro string, worldNews []models.SourceDocument) (map[string]*Signal, error) {
+	if len(inputs) == 0 {
+		return map[string]*Signal{}, nil
+	}
+
+	genCfg := geminiGenConfig{
+		ResponseMimeType: "application/json",
+		ResponseSchema:   batchSignalSchema(),
+	}
+	if c.thinkingLevel != "" {
+		genCfg.ThinkingConfig = &geminiThinkingConfig{ThinkingLevel: c.thinkingLevel}
+	}
+
+	reqPayload := geminiRequest{
+		SystemInstruction: &geminiContent{
+			Parts: []geminiPart{{Text: systemPrompt}},
+		},
+		Contents: []geminiContent{
+			{
+				Role:  "user",
+				Parts: []geminiPart{{Text: buildBatchPrompt(inputs, asOfDate, horizonDays, globalMacro, worldNews)}},
+			},
+		},
+		GenerationConfig: genCfg,
+	}
+
+	body, err := json.Marshal(reqPayload)
+	if err != nil {
+		return nil, fmt.Errorf("marshal batch Gemini request: %w", err)
+	}
+
+	batchClient := &http.Client{Timeout: 180 * time.Second}
+	url := fmt.Sprintf(endpointFmt, c.model)
+	respBytes, err := c.postWithRetry(ctx, batchClient, url, body)
+	if err != nil {
+		return nil, err
+	}
+
+	rawJSON, err := extractCandidateText(respBytes, "BATCH")
+	if err != nil {
+		return nil, err
+	}
+
+	var parsed batchResponseJSON
+	if err := json.Unmarshal([]byte(rawJSON), &parsed); err != nil {
+		return nil, fmt.Errorf("parse Gemini batch JSON: %w", err)
+	}
+	if len(parsed.Signals) == 0 {
+		return nil, fmt.Errorf("Gemini batch returned zero signals")
+	}
+
+	out := make(map[string]*Signal, len(parsed.Signals))
+	for _, item := range parsed.Signals {
+		t := strings.ToUpper(strings.TrimSpace(item.Ticker))
+		if t == "" {
+			continue
+		}
+		out[t] = &Signal{
+			CatalystScore:  clampScore(item.CatalystScore),
+			SentimentScore: clampScore(item.SentimentScore),
+			MacroFitScore:  clampScore(item.MacroFitScore),
+			Summary:        strings.TrimSpace(item.Summary),
+			KeyDrivers:     item.KeyDrivers,
+			KeyRisks:       item.KeyRisks,
+		}
+	}
+	return out, nil
+}
+
+func extractCandidateText(respBytes []byte, label string) (string, error) {
+	var gResp geminiResponse
+	if err := json.Unmarshal(respBytes, &gResp); err != nil {
+		return "", fmt.Errorf("decode Gemini response: %w", err)
+	}
+	if gResp.Error != nil {
+		return "", fmt.Errorf("Gemini API error %d: %s", gResp.Error.Code, gResp.Error.Message)
+	}
+	if len(gResp.Candidates) == 0 || len(gResp.Candidates[0].Content.Parts) == 0 {
+		return "", fmt.Errorf("Gemini returned no candidates for %s", label)
+	}
+	return strings.TrimSpace(gResp.Candidates[0].Content.Parts[0].Text), nil
 }
 
 func (c *Client) waitTurn(ctx context.Context) error {
@@ -238,9 +331,10 @@ func (c *Client) waitTurn(ctx context.Context) error {
 	return nil
 }
 
-func (c *Client) postWithRetry(ctx context.Context, url string, body []byte) ([]byte, error) {
-	const maxAttempts = 4
-	backoff := 2 * time.Second
+// postWithRetry sends at most 2 attempts (1 initial + 1 retry) to protect RPD limits.
+// On transient 503/5xx spikes it waits 35s so the server spike actually clears.
+func (c *Client) postWithRetry(ctx context.Context, httpClient *http.Client, url string, body []byte) ([]byte, error) {
+	const maxAttempts = 2
 	var lastErr error
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
@@ -255,8 +349,8 @@ func (c *Client) postWithRetry(ctx context.Context, url string, body []byte) ([]
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("x-goog-api-key", c.apiKey)
 
-		wait := backoff
-		resp, err := c.httpClient.Do(req)
+		wait := 35 * time.Second
+		resp, err := httpClient.Do(req)
 		if err != nil {
 			lastErr = fmt.Errorf("call Gemini API: %w", err)
 		} else {
@@ -278,6 +372,8 @@ func (c *Client) postWithRetry(ctx context.Context, url string, body []byte) ([]
 				}
 				if d := parseRetryDelay(snippet); d > 0 {
 					wait = d
+				} else if resp.StatusCode == http.StatusTooManyRequests {
+					wait = 20 * time.Second
 				}
 			}
 		}
@@ -292,7 +388,6 @@ func (c *Client) postWithRetry(ctx context.Context, url string, body []byte) ([]
 			return nil, ctx.Err()
 		case <-timer.C:
 		}
-		backoff *= 2
 	}
 
 	return nil, lastErr
@@ -312,7 +407,11 @@ func isRetryableStatus(code int) bool {
 }
 
 func isHardQuotaError(body string) bool {
-	return strings.Contains(body, "limit: 0") || strings.Contains(body, "PerDay")
+	low := strings.ToLower(body)
+	return strings.Contains(low, "limit: 0") ||
+		strings.Contains(low, "perday") ||
+		strings.Contains(low, "per day") ||
+		reRetryHours.MatchString(body)
 }
 
 func parseRetryDelay(body string) time.Duration {
@@ -324,8 +423,8 @@ func parseRetryDelay(body string) time.Duration {
 	if err != nil || secs <= 0 {
 		return 0
 	}
-	if secs > 45 {
-		secs = 45
+	if secs > 50 {
+		secs = 50
 	}
 	return time.Duration(secs*float64(time.Second)) + time.Second
 }
@@ -357,74 +456,107 @@ func buildPrompt(in CompanyInput) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Analysis Date: %s\n", in.AsOfDate)
 	fmt.Fprintf(&b, "Target Forecast Horizon: %s\n", hText)
-	fmt.Fprintf(&b, "Company: %s (%s | %s) | Sector: %s | Theme: %s\n",
-		in.Company.Name, in.Company.Ticker, in.Company.Exchange, in.Company.Sector, in.Company.Theme)
-
 	if strings.TrimSpace(in.MacroNote) != "" {
 		fmt.Fprintf(&b, "Macro & Market Context: %s\n", strings.TrimSpace(in.MacroNote))
 	} else {
 		b.WriteString("Macro & Market Context: Not specified (treat macro_fit_score near 50 unless sector exposure strongly implies risk/tailwind).\n")
 	}
 
-	if len(in.WorldNews) > 0 {
-		b.WriteString("\nGlobal World & Geopolitical Headlines (conflicts, policy, trade, macro — last 7 days):\n")
-		for _, doc := range in.WorldNews {
-			dateStr := "recent"
-			if !doc.PublishedAt.IsZero() {
-				dateStr = doc.PublishedAt.Format("2006-01-02")
-			}
-			fmt.Fprintf(&b, "- [%s | %s] %s\n", dateStr, doc.Content, doc.Title)
-		}
+	writeWorldNewsBlock(&b, in.WorldNews)
+	writeCompanyBlock(&b, in, 3500)
+
+	fmt.Fprintf(&b, "\nReturn catalyst_score, sentiment_score, macro_fit_score (0-100), a concise 2-3 sentence summary focused on the %s outlook, ONLY genuinely positive key_drivers (0-3 items; empty if none), and up to 3 key_risks.", hText)
+	return b.String()
+}
+
+func buildBatchPrompt(inputs []CompanyInput, asOfDate string, horizonDays int, globalMacro string, worldNews []models.SourceDocument) string {
+	hText := horizonText(horizonDays)
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "Analysis Date: %s\n", asOfDate)
+	fmt.Fprintf(&b, "Target Forecast Horizon: %s\n", hText)
+	fmt.Fprintf(&b, "Total Companies in Batch: %d\n", len(inputs))
+	if strings.TrimSpace(globalMacro) != "" {
+		fmt.Fprintf(&b, "Global Macro & Market Context: %s\n", strings.TrimSpace(globalMacro))
+	}
+	writeWorldNewsBlock(&b, worldNews)
+
+	b.WriteString("\n=== COMPANIES TO EVALUATE (evaluate ALL tickers consistently against each other) ===\n")
+	for _, in := range inputs {
+		b.WriteString("\n")
+		writeCompanyBlock(&b, in, 1800)
 	}
 
+	fmt.Fprintf(&b, "\nReturn JSON with `signals` containing EXACTLY ONE entry per ticker (%d entries total). Score catalyst_score, sentiment_score, macro_fit_score (0-100) for the %s horizon, give a concise 2-3 sentence summary, ONLY genuinely positive key_drivers (0-3 items; empty if none), and up to 3 key_risks.", len(inputs), hText)
+	return b.String()
+}
+
+func writeWorldNewsBlock(b *strings.Builder, worldNews []models.SourceDocument) {
+	if len(worldNews) == 0 {
+		return
+	}
+	b.WriteString("\nGlobal World & Geopolitical Headlines (conflicts, policy, trade, macro — last 7 days):\n")
+	for _, doc := range worldNews {
+		dateStr := "recent"
+		if !doc.PublishedAt.IsZero() {
+			dateStr = doc.PublishedAt.Format("2006-01-02")
+		}
+		fmt.Fprintf(b, "- [%s | %s] %s\n", dateStr, doc.Content, doc.Title)
+	}
+}
+
+func writeCompanyBlock(b *strings.Builder, in CompanyInput, max8K int) {
+	fmt.Fprintf(b, "--- %s: %s (%s | Sector: %s | Theme: %s) ---\n",
+		in.Company.Ticker, in.Company.Name, in.Company.Exchange, in.Company.Sector, in.Company.Theme)
+
+	if strings.TrimSpace(in.MacroNote) != "" {
+		fmt.Fprintf(b, "Price/Context: %s\n", strings.TrimSpace(in.MacroNote))
+	}
 	if in.Financials != nil {
 		f := in.Financials
-		fmt.Fprintf(&b, "\nLatest Single-Quarter XBRL Financials (period end %s):\n", f.PeriodEnd)
-		fmt.Fprintf(&b, "- Revenue: $%.0f (YoY: %+.1f%%)\n", f.Revenue, f.RevenueYoYPct)
-		fmt.Fprintf(&b, "- Operating Margin: %.1f%%\n", f.OperatingMargin)
-		fmt.Fprintf(&b, "- Diluted EPS: $%.2f\n", f.DilutedEPS)
-		fmt.Fprintf(&b, "- Cash & Equiv: $%.0f | Long-Term Debt: $%.0f\n", f.CashAndEquiv, f.LongTermDebt)
+		fmt.Fprintf(b, "XBRL (period end %s): Revenue=$%.0f (YoY: %+.1f%%) | OpMargin=%.1f%% | EPS=$%.2f | Cash=$%.0f | LT Debt=$%.0f\n",
+			f.PeriodEnd, f.Revenue, f.RevenueYoYPct, f.OperatingMargin, f.DilutedEPS, f.CashAndEquiv, f.LongTermDebt)
 	} else {
-		b.WriteString("\nLatest XBRL Financials: Unavailable.\n")
+		b.WriteString("XBRL: Unavailable.\n")
 	}
-
 	if in.Insider != nil {
 		ins := in.Insider
-		fmt.Fprintf(&b, "\nSEC Form 4 Open-Market Insider Activity (last %d days, %d XML filings parsed):\n", ins.LookbackDays, ins.FilingsScanned)
-		fmt.Fprintf(&b, "- Open-Market Buys (P): %d trades by %d distinct insiders totaling $%.0f\n", ins.BuysCount, ins.DistinctBuyers, ins.BuyValueUSD)
-		fmt.Fprintf(&b, "- Open-Market Sells (S): %d trades by %d distinct insiders totaling $%.0f\n", ins.SellsCount, ins.DistinctSellers, ins.SellValueUSD)
+		fmt.Fprintf(b, "Form 4 (%dd, %d XML): Buys=%d (%d insiders, $%.0f) | Sells=%d (%d insiders, $%.0f)\n",
+			ins.LookbackDays, ins.FilingsScanned, ins.BuysCount, ins.DistinctBuyers, ins.BuyValueUSD, ins.SellsCount, ins.DistinctSellers, ins.SellValueUSD)
 		for _, t := range ins.NotableTrades {
-			fmt.Fprintf(&b, "  * %s %s (%s) code=%s shares=%.0f @ $%.2f ($%.0f)\n",
+			fmt.Fprintf(b, "  * %s %s (%s) %s %.0f @ $%.2f ($%.0f)\n",
 				t.TransactionDate, t.OwnerName, t.Role, t.Code, t.Shares, t.Price, t.ValueUSD)
 		}
 	}
-
-	b.WriteString("\nRecent Corporate SEC Filings (10-K/10-Q/8-K):\n")
-	for _, f := range in.Filings {
-		items := ""
-		if len(f.Items) > 0 {
-			items = " items=[" + strings.Join(f.Items, ",") + "]"
+	if len(in.Filings) > 0 {
+		b.WriteString("SEC Filings: ")
+		var parts []string
+		for _, f := range in.Filings {
+			items := ""
+			if len(f.Items) > 0 {
+				items = "[" + strings.Join(f.Items, ",") + "]"
+			}
+			parts = append(parts, fmt.Sprintf("%s %s%s", f.Form, f.FilingDate, items))
 		}
-		fmt.Fprintf(&b, "- %s filed %s (period %s)%s\n", f.Form, f.FilingDate, f.ReportDate, items)
+		b.WriteString(strings.Join(parts, "; ") + "\n")
 	}
-
-	if strings.TrimSpace(in.Latest8KText) != "" {
-		fmt.Fprintf(&b, "\nExcerpt from Most Recent 8-K:\n%s\n", in.Latest8KText)
+	if txt := strings.TrimSpace(in.Latest8KText); txt != "" {
+		runes := []rune(txt)
+		if max8K > 0 && len(runes) > max8K {
+			txt = string(runes[:max8K])
+		}
+		fmt.Fprintf(b, "Latest 8-K Excerpt: %s\n", txt)
 	}
-
 	if len(in.News) > 0 {
-		b.WriteString("\nRecent Company News Headlines (last 14 days):\n")
+		b.WriteString("Company News (14d):\n")
 		for _, doc := range in.News {
 			dateStr := "recent"
 			if !doc.PublishedAt.IsZero() {
 				dateStr = doc.PublishedAt.Format("2006-01-02")
 			}
-			fmt.Fprintf(&b, "- [%s | %s] %s\n", dateStr, doc.Content, doc.Title)
+			fmt.Fprintf(b, "  - [%s | %s] %s\n", dateStr, doc.Content, doc.Title)
 		}
 	}
-
-	fmt.Fprintf(&b, "\nScore catalyst_score (near-term catalysts relevant to %s), sentiment_score (filing/news tone & momentum), and macro_fit_score (how well the company fits current macro, rates, and global geopolitical risks, 0-100). Provide a concise 2-3 sentence summary focused on the %s outlook, up to 3 key_drivers, and up to 3 key_risks.", hText, hText)
-	return b.String()
 }
 
 func signalSchema() map[string]any {
@@ -436,8 +568,9 @@ func signalSchema() map[string]any {
 			"macro_fit_score": map[string]any{"type": "NUMBER", "description": "0-100 score for fit with current macro and geopolitical environment"},
 			"summary":         map[string]any{"type": "STRING", "description": "2-3 concise sentences explaining the outlook"},
 			"key_drivers": map[string]any{
-				"type":  "ARRAY",
-				"items": map[string]any{"type": "STRING"},
+				"type":        "ARRAY",
+				"description": "ONLY genuinely positive/bullish drivers; empty array if none",
+				"items":       map[string]any{"type": "STRING"},
 			},
 			"key_risks": map[string]any{
 				"type":  "ARRAY",
@@ -452,6 +585,46 @@ func signalSchema() map[string]any {
 			"key_drivers",
 			"key_risks",
 		},
+	}
+}
+
+func batchSignalSchema() map[string]any {
+	return map[string]any{
+		"type": "OBJECT",
+		"properties": map[string]any{
+			"signals": map[string]any{
+				"type": "ARRAY",
+				"items": map[string]any{
+					"type": "OBJECT",
+					"properties": map[string]any{
+						"ticker":          map[string]any{"type": "STRING"},
+						"catalyst_score":  map[string]any{"type": "NUMBER"},
+						"sentiment_score": map[string]any{"type": "NUMBER"},
+						"macro_fit_score": map[string]any{"type": "NUMBER"},
+						"summary":         map[string]any{"type": "STRING"},
+						"key_drivers": map[string]any{
+							"type":        "ARRAY",
+							"description": "ONLY genuinely positive/bullish drivers; empty array if none",
+							"items":       map[string]any{"type": "STRING"},
+						},
+						"key_risks": map[string]any{
+							"type":  "ARRAY",
+							"items": map[string]any{"type": "STRING"},
+						},
+					},
+					"required": []string{
+						"ticker",
+						"catalyst_score",
+						"sentiment_score",
+						"macro_fit_score",
+						"summary",
+						"key_drivers",
+						"key_risks",
+					},
+				},
+			},
+		},
+		"required": []string{"signals"},
 	}
 }
 

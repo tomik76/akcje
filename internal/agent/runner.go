@@ -24,6 +24,9 @@ var (
 	form4Only = []string{"4"}
 )
 
+// PromptFallbackFn asks the user whether to retry using the next model in the fallback chain.
+type PromptFallbackFn func(ctx context.Context, failedModel, errMsg, nextDisplayModel string) bool
+
 // Options configures a single analysis run.
 type Options struct {
 	WatchlistPath  string
@@ -31,6 +34,7 @@ type Options struct {
 	APIKey         string
 	Model          string
 	ThinkingLevel  string
+	BatchMode      bool
 	MacroNote      string
 	HorizonDays    int
 	Limit          int
@@ -40,6 +44,7 @@ type Options struct {
 	PredictionsDir string
 	ReportsDir     string
 	OutPath        string
+	PromptFallback PromptFallbackFn
 }
 
 // RunResult holds the completed outputs of an analysis run.
@@ -58,7 +63,19 @@ type RunResult struct {
 	ReviewReportPath string
 }
 
-// Run executes the full SEC + Form 4 + macro + world/company news + LLM + scoring + report pipeline.
+type gatheredCompany struct {
+	comp      models.Company
+	filings   []models.SECFiling
+	insider   *models.InsiderSummary
+	fin       *models.FinancialSnapshot
+	headlines []models.SourceDocument
+	priceSnap *collector.PriceSnapshot
+	snippet8K string
+	priceLine string
+}
+
+// Run executes the full SEC + Form 4 + macro + world/company news + LLM (batch or per-company)
+// + interactive fallback chain + scoring + report pipeline.
 func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, error) {
 	emit := func(format string, args ...any) {
 		if logFn != nil {
@@ -96,15 +113,23 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 	marketClient := collector.NewMarketClient()
 	newsClient := collector.NewNewsClient()
 
-	var llmClient *analyzer.Client
-	modelUsed := "quant-only"
-	if key := strings.TrimSpace(opts.APIKey); key != "" {
-		llmClient, err = analyzer.NewClientWithThinking(key, opts.Model, opts.ThinkingLevel)
+	apiKey := strings.TrimSpace(opts.APIKey)
+	var activeClient *analyzer.Client
+	triedModels := make(map[string]bool)
+	initialDisplay := "quant-only"
+
+	if apiKey != "" {
+		activeClient, err = analyzer.NewClientWithThinking(apiKey, opts.Model, opts.ThinkingLevel)
 		if err != nil {
 			return nil, err
 		}
-		modelUsed = llmClient.DisplayModel()
-		emit("LLM aktywny: %s | Horyzont: %s (%s)", modelUsed, hLabel, hTag)
+		triedModels[strings.ToLower(activeClient.Model())] = true
+		initialDisplay = activeClient.DisplayModel()
+		modeName := "per spółka"
+		if opts.BatchMode {
+			modeName = "BATCH (1 zapytanie)"
+		}
+		emit("LLM aktywny: %s | Tryb: %s | Horyzont: %s (%s)", initialDisplay, modeName, hLabel, hTag)
 	} else {
 		emit("LLM wyłączony (brak GEMINI_API_KEY) — tryb ilościowy | Horyzont: %s (%s)", hLabel, hTag)
 	}
@@ -138,22 +163,20 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 	runTime := now.Format("15:04:05")
 	dueDate := now.AddDate(0, 0, normDays).Format("2006-01-02")
 
-	results := make([]models.AnalysisResult, 0, len(companies))
+	// Phase 1: gather all market, SEC, Form 4, and news data once (reused if switching models!).
+	gathered := make([]gatheredCompany, 0, len(companies))
 	prices := make(map[string]*collector.PriceSnapshot, len(companies))
 	newsByTicker := make(map[string][]models.SourceDocument, len(companies))
-	modelByTicker := make(map[string]string, len(companies))
-	predRecords := make([]storage.PredictionRecord, 0, len(companies))
-	llmOK, llmFail := 0, 0
 
 	for idx, comp := range companies {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		emit("[%d/%d] Skanuję %s (%s)...", idx+1, len(companies), comp.Ticker, comp.Name)
+		emit("[%d/%d] Pobieram dane %s (%s)...", idx+1, len(companies), comp.Ticker, comp.Name)
 
-		corpFilings, err := edgar.FetchRecentFilings(ctx, comp, corpForms, opts.FilingsPerCo)
-		if err != nil {
-			emit("  ostrzeżenie (10-K/10-Q/8-K) %s: %v", comp.Ticker, err)
+		corpFilings, fErr := edgar.FetchRecentFilings(ctx, comp, corpForms, opts.FilingsPerCo)
+		if fErr != nil {
+			emit("  ostrzeżenie (10-K/10-Q/8-K) %s: %v", comp.Ticker, fErr)
 			continue
 		}
 
@@ -186,64 +209,187 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 		}
 
 		priceSnap, pErr := marketClient.FetchPriceSnapshot(ctx, comp.Ticker)
+		priceLine := ""
 		if pErr != nil {
 			emit("  ostrzeżenie (cena) %s: %v", comp.Ticker, pErr)
 		} else {
 			prices[comp.Ticker] = priceSnap
+			priceLine = fmt.Sprintf("Recent stock price: $%.2f (as of %s, 4W change %+.1f%%, vs 3M high %+.1f%%)",
+				priceSnap.Price, priceSnap.AsOfDate, priceSnap.Return4WPct, priceSnap.DistFrom3MHighPct)
 		}
 
-		var sig *analyzer.Signal
-		recordModel := modelUsed
-		if llmClient != nil {
-			var snippet8K string
+		var snippet8K string
+		if activeClient != nil {
 			for _, f := range corpFilings {
 				if f.Form == "8-K" && f.PrimaryDocURL != "" {
-					if txt, err := edgar.FetchFilingSnippet(ctx, f.PrimaryDocURL, 3500); err == nil {
+					limit8K := 3500
+					if opts.BatchMode {
+						limit8K = 1800
+					}
+					if txt, sErr := edgar.FetchFilingSnippet(ctx, f.PrimaryDocURL, limit8K); sErr == nil {
 						snippet8K = txt
 					}
 					break
 				}
 			}
-			companyMacro := combinedMacro
-			if priceSnap != nil {
-				priceLine := fmt.Sprintf("Recent stock price: $%.2f (as of %s, 4W change %+.1f%%, vs 3M high %+.1f%%)",
-					priceSnap.Price, priceSnap.AsOfDate, priceSnap.Return4WPct, priceSnap.DistFrom3MHighPct)
-				if companyMacro != "" {
-					companyMacro += " | " + priceLine
-				} else {
-					companyMacro = priceLine
+		}
+
+		gathered = append(gathered, gatheredCompany{
+			comp:      comp,
+			filings:   corpFilings,
+			insider:   insider,
+			fin:       fin,
+			headlines: headlines,
+			priceSnap: priceSnap,
+			snippet8K: snippet8K,
+			priceLine: priceLine,
+		})
+	}
+
+	// Phase 2: LLM evaluation (batch 1-request OR per-company) with interactive model fallback chain.
+	signalsByTicker := make(map[string]*analyzer.Signal, len(gathered))
+	modelByTicker := make(map[string]string, len(gathered))
+	llmOK, llmFail := 0, 0
+	usedModelsSet := make(map[string]struct{})
+
+	askSwitchModel := func(failedClient *analyzer.Client, failErr error) *analyzer.Client {
+		if opts.PromptFallback == nil || apiKey == "" {
+			return nil
+		}
+		for {
+			next, ok := analyzer.NextFallback(failedClient.Model(), triedModels)
+			if !ok {
+				emit("Brak kolejnych modeli w łańcuchu fallback.")
+				return nil
+			}
+			triedModels[strings.ToLower(next.Model)] = true
+
+			cand, cErr := analyzer.NewClientWithThinking(apiKey, next.Model, next.ThinkingLevel)
+			if cErr != nil {
+				continue
+			}
+			if opts.PromptFallback(ctx, failedClient.DisplayModel(), failErr.Error(), cand.DisplayModel()) {
+				emit("Przełączam model AI: %s -> %s", failedClient.DisplayModel(), cand.DisplayModel())
+				return cand
+			}
+			emit("Użytkownik zrezygnował z przełączenia na %s — przechodzę do fallbacku bez LLM.", cand.DisplayModel())
+			return nil
+		}
+	}
+
+	if activeClient != nil && len(gathered) > 0 {
+		if opts.BatchMode {
+			batchInputs := make([]analyzer.CompanyInput, 0, len(gathered))
+			for _, g := range gathered {
+				batchInputs = append(batchInputs, analyzer.CompanyInput{
+					Company:      g.comp,
+					AsOfDate:     asOf,
+					HorizonDays:  normDays,
+					Financials:   g.fin,
+					Insider:      g.insider,
+					Filings:      g.filings,
+					Latest8KText: g.snippet8K,
+					News:         g.headlines,
+					MacroNote:    g.priceLine,
+				})
+			}
+
+			for activeClient != nil {
+				emit("Wysyłam BATCH (%d spółek w 1 zapytaniu) do %s...", len(batchInputs), activeClient.DisplayModel())
+				sigMap, bErr := activeClient.AnalyzeBatch(ctx, batchInputs, asOf, normDays, combinedMacro, worldNews)
+				if bErr == nil && len(sigMap) > 0 {
+					usedModelsSet[activeClient.DisplayModel()] = struct{}{}
+					for _, g := range gathered {
+						if sig, ok := sigMap[g.comp.Ticker]; ok && sig != nil {
+							signalsByTicker[g.comp.Ticker] = sig
+							modelByTicker[g.comp.Ticker] = activeClient.DisplayModel()
+							llmOK++
+						} else {
+							modelByTicker[g.comp.Ticker] = "fallback:" + activeClient.DisplayModel()
+							llmFail++
+						}
+					}
+					emit("BATCH OK (%s): otrzymano %d/%d spółek.", activeClient.DisplayModel(), llmOK, len(gathered))
+					break
+				}
+				emit("ostrzeżenie (BATCH %s): %v", activeClient.DisplayModel(), bErr)
+				nextClient := askSwitchModel(activeClient, bErr)
+				if nextClient == nil {
+					for _, g := range gathered {
+						modelByTicker[g.comp.Ticker] = "fallback:" + activeClient.DisplayModel()
+						llmFail++
+					}
+					break
+				}
+				activeClient = nextClient
+			}
+		} else {
+			for _, g := range gathered {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				companyMacro := combinedMacro
+				if g.priceLine != "" {
+					if companyMacro != "" {
+						companyMacro += " | " + g.priceLine
+					} else {
+						companyMacro = g.priceLine
+					}
+				}
+				in := analyzer.CompanyInput{
+					Company:      g.comp,
+					AsOfDate:     asOf,
+					HorizonDays:  normDays,
+					Financials:   g.fin,
+					Insider:      g.insider,
+					Filings:      g.filings,
+					Latest8KText: g.snippet8K,
+					News:         g.headlines,
+					WorldNews:    worldNews,
+					MacroNote:    companyMacro,
+				}
+
+				for {
+					sig, sErr := activeClient.AnalyzeCompany(ctx, in)
+					if sErr == nil && sig != nil {
+						signalsByTicker[g.comp.Ticker] = sig
+						modelByTicker[g.comp.Ticker] = activeClient.DisplayModel()
+						usedModelsSet[activeClient.DisplayModel()] = struct{}{}
+						llmOK++
+						emit("  LLM OK %s (%s)", g.comp.Ticker, activeClient.DisplayModel())
+						break
+					}
+					emit("  ostrzeżenie (LLM %s) %s: %v", activeClient.DisplayModel(), g.comp.Ticker, sErr)
+					nextClient := askSwitchModel(activeClient, sErr)
+					if nextClient == nil {
+						modelByTicker[g.comp.Ticker] = "fallback:" + activeClient.DisplayModel()
+						llmFail++
+						break
+					}
+					activeClient = nextClient
 				}
 			}
-			sig, err = llmClient.AnalyzeCompany(ctx, analyzer.CompanyInput{
-				Company:      comp,
-				AsOfDate:     asOf,
-				HorizonDays:  normDays,
-				Financials:   fin,
-				Insider:      insider,
-				Filings:      corpFilings,
-				Latest8KText: snippet8K,
-				News:         headlines,
-				WorldNews:    worldNews,
-				MacroNote:    companyMacro,
-			})
-			if err != nil || sig == nil {
-				llmFail++
-				recordModel = "fallback:" + modelUsed
-				emit("  ostrzeżenie (LLM fallback) %s: %v", comp.Ticker, err)
-			} else {
-				llmOK++
-				emit("  LLM OK (%s)", modelUsed)
-			}
 		}
-		modelByTicker[comp.Ticker] = recordModel
+	}
 
-		score, forecast, summary := scoring.Evaluate(fin, insider, sig, normDays)
+	// Phase 3: scoring, separate prediction files, and Markdown audit report.
+	results := make([]models.AnalysisResult, 0, len(gathered))
+	predRecords := make([]storage.PredictionRecord, 0, len(gathered))
 
-		sources := make([]string, 0, len(corpFilings)+len(headlines))
-		for _, f := range corpFilings {
+	for _, g := range gathered {
+		sig := signalsByTicker[g.comp.Ticker]
+		recModel := modelByTicker[g.comp.Ticker]
+		if recModel == "" {
+			recModel = "quant-only"
+		}
+
+		score, forecast, summary := scoring.Evaluate(g.fin, g.insider, sig, normDays)
+
+		sources := make([]string, 0, len(g.filings)+len(g.headlines))
+		for _, f := range g.filings {
 			sources = append(sources, f.PrimaryDocURL)
 		}
-		for _, h := range headlines {
+		for _, h := range g.headlines {
 			if h.URL != "" {
 				sources = append(sources, h.URL)
 			}
@@ -251,10 +397,10 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 
 		results = append(results, models.AnalysisResult{
 			GeneratedAt:   time.Now().UTC(),
-			Company:       comp,
-			LatestFilings: corpFilings,
-			Financials:    fin,
-			Insider:       insider,
+			Company:       g.comp,
+			LatestFilings: g.filings,
+			Financials:    g.fin,
+			Insider:       g.insider,
 			Market:        marketCtx,
 			Score:         score,
 			Forecast:      forecast,
@@ -263,8 +409,8 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 		})
 
 		entryPrice := 0.0
-		if priceSnap != nil && priceSnap.Price > 0 {
-			entryPrice = priceSnap.Price
+		if g.priceSnap != nil && g.priceSnap.Price > 0 {
+			entryPrice = g.priceSnap.Price
 		}
 		predRecords = append(predRecords, storage.PredictionRecord{
 			RunDate:      asOf,
@@ -273,9 +419,9 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 			HorizonTag:   hTag,
 			HorizonLabel: hLabel,
 			DueDate:      dueDate,
-			Ticker:       comp.Ticker,
-			CompanyName:  comp.Name,
-			Model:        recordModel,
+			Ticker:       g.comp.Ticker,
+			CompanyName:  g.comp.Name,
+			Model:        recModel,
 			EntryPrice:   entryPrice,
 			TotalScore:   score.TotalScore,
 			ProbUp:       forecast.ProbUp,
@@ -292,11 +438,19 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 		return results[i].Score.TotalScore > results[j].Score.TotalScore
 	})
 
-	finalModelLabel := modelUsed
-	if llmClient != nil {
+	finalModelLabel := initialDisplay
+	if apiKey != "" {
+		var usedList []string
+		for m := range usedModelsSet {
+			usedList = append(usedList, m)
+		}
+		sort.Strings(usedList)
+		if len(usedList) > 0 {
+			finalModelLabel = strings.Join(usedList, " + ")
+		}
 		emit("Podsumowanie LLM: AI OK %d/%d, fallback: %d", llmOK, llmOK+llmFail, llmFail)
 		if llmFail > 0 {
-			finalModelLabel = fmt.Sprintf("%s (AI OK %d/%d)", modelUsed, llmOK, llmOK+llmFail)
+			finalModelLabel = fmt.Sprintf("%s (AI OK %d/%d)", finalModelLabel, llmOK, llmOK+llmFail)
 		}
 	}
 

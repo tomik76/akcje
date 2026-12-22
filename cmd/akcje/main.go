@@ -31,12 +31,13 @@ func run() error {
 	userAgent := flag.String("user-agent", "", "SEC EDGAR User-Agent header (or set SEC_USER_AGENT env var)")
 	model := flag.String("model", "", "Gemini model ID (default: gemini-3.5-flash-lite, or GEMINI_MODEL env var)")
 	macroNote := flag.String("macro", "", "optional extra macro note appended to live FRED indicators")
-	horizonDays := flag.Int("horizon", 28, "forecast horizon in calendar days: 1, 7, 14, 28, or 56")
+	horizonDays := flag.Int("horizon", 28, "forecast horizon in calendar days: 1, 2, 3, 4, 7, 14, 28, or 56")
 	limit := flag.Int("limit", 0, "max companies to scan in CLI mode (0 = all)")
 	filingsPerCo := flag.Int("filings", 5, "number of recent 10-K/10-Q/8-K filings per company")
 	form4Days := flag.Int("form4-days", 60, "lookback days for Form 4 insider XML trades")
 	newsMax := flag.Int("news", 8, "max recent RSS news headlines per company (0 = disable)")
 	predictionsDir := flag.String("ledger", "data/predictions", "directory where each prediction is saved as its own JSON file")
+	reportsDir := flag.String("reports", "data/reports", "directory where Markdown review reports are saved")
 	gradeMode := flag.Bool("grade", false, "grade all due prediction files in -ledger and exit")
 	outPath := flag.String("out", "data/latest_analysis.json", "path to save/load latest ranking preview JSON")
 	flag.Parse()
@@ -62,6 +63,7 @@ func run() error {
 			Addr:           *addr,
 			WatchlistPath:  *watchlistPath,
 			PredictionsDir: *predictionsDir,
+			ReportsDir:     *reportsDir,
 			OutPath:        *outPath,
 			UserAgent:      ua,
 			APIKey:         apiKey,
@@ -119,6 +121,7 @@ func run() error {
 		Form4Days:      *form4Days,
 		NewsMax:        *newsMax,
 		PredictionsDir: *predictionsDir,
+		ReportsDir:     *reportsDir,
 		OutPath:        *outPath,
 	}, func(msg string) {
 		fmt.Println(msg)
@@ -156,6 +159,9 @@ func run() error {
 		)
 	}
 
+	if res.ReviewReportPath != "" {
+		fmt.Printf("\nRaport do oceny AI: %s\n", res.ReviewReportPath)
+	}
 	return nil
 }
 

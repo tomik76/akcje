@@ -1,450 +1,768 @@
-package collector
+package web
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"fmt"
-	"io"
+	"math"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/tomik76/akcje/internal/agent"
+	"github.com/tomik76/akcje/internal/analyzer"
+	"github.com/tomik76/akcje/internal/collector"
 	"github.com/tomik76/akcje/internal/models"
+	"github.com/tomik76/akcje/internal/report"
+	"github.com/tomik76/akcje/internal/scoring"
+	"github.com/tomik76/akcje/internal/storage"
+	"github.com/tomik76/akcje/internal/watchlist"
 )
 
-const (
-	submissionsURLTemplate  = "https://data.sec.gov/submissions/CIK%s.json"
-	companyFactsURLTemplate = "https://data.sec.gov/api/xbrl/companyfacts/CIK%s.json"
-	archiveURLTemplate      = "https://www.sec.gov/Archives/edgar/data/%s/%s/%s"
+//go:embed index.html
+var indexHTML []byte
 
-	maxSubmissionsBytes = 25 << 20 // 25 MiB safety cap
-	maxFactsBytes       = 40 << 20 // 40 MiB safety cap
-)
-
-// EDGARClient queries SEC EDGAR JSON APIs with rate limiting and required User-Agent.
-type EDGARClient struct {
-	httpClient *http.Client
-	userAgent  string
-	minDelay   time.Duration
-
-	mu      sync.Mutex
-	lastReq time.Time
+// Config configures the embedded Polish web GUI server.
+type Config struct {
+	Addr           string
+	WatchlistPath  string
+	PredictionsDir string
+	ReportsDir     string
+	OutPath        string
+	UserAgent      string
+	APIKey         string
+	DefaultModel   string
+	DefaultHorizon int
 }
 
-// NewEDGARClient creates a rate-limited SEC EDGAR client (5 req/s max).
-func NewEDGARClient(userAgent string) (*EDGARClient, error) {
-	ua := strings.TrimSpace(userAgent)
-	if ua == "" {
-		return nil, fmt.Errorf("SEC User-Agent is required (example: akcje/0.1 your-email@domain.com)")
-	}
-	return &EDGARClient{
-		httpClient: &http.Client{Timeout: 25 * time.Second},
-		userAgent:  ua,
-		minDelay:   200 * time.Millisecond,
-	}, nil
+// Server serves the embedded dashboard and JSON API on localhost.
+type Server struct {
+	cfg    Config
+	market *collector.MarketClient
+
+	mu           sync.Mutex
+	running      bool
+	runSeq       int
+	lastErr      string
+	logs         []string
+	results      []models.AnalysisResult
+	prices       map[string]*collector.PriceSnapshot
+	worldNews    []models.SourceDocument
+	marketCtx    models.MarketContext
+	modelUsed    string
+	horizonLabel string
+	lastReview   string
 }
 
-type submissionsResponse struct {
-	CIK     string `json:"cik"`
-	Name    string `json:"name"`
-	Filings struct {
-		Recent recentFilings `json:"recent"`
-	} `json:"filings"`
+// NewServer constructs a Server and preloads the latest saved JSON snapshot if present.
+func NewServer(cfg Config) *Server {
+	if strings.TrimSpace(cfg.Addr) == "" {
+		cfg.Addr = "127.0.0.1:8080"
+	}
+	if strings.TrimSpace(cfg.DefaultModel) == "" {
+		cfg.DefaultModel = analyzer.DefaultModel
+	}
+	if strings.TrimSpace(cfg.PredictionsDir) == "" {
+		cfg.PredictionsDir = "data/predictions"
+	}
+	if strings.TrimSpace(cfg.ReportsDir) == "" {
+		cfg.ReportsDir = "data/reports"
+	}
+	normDays, _, hLabel := scoring.NormalizeHorizon(cfg.DefaultHorizon)
+	cfg.DefaultHorizon = normDays
+
+	s := &Server{
+		cfg:          cfg,
+		market:       collector.NewMarketClient(),
+		prices:       make(map[string]*collector.PriceSnapshot),
+		modelUsed:    cfg.DefaultModel,
+		horizonLabel: hLabel,
+	}
+	s.preloadSnapshot()
+	return s
 }
 
-type recentFilings struct {
-	AccessionNumber []string          `json:"accessionNumber"`
-	FilingDate      []string          `json:"filingDate"`
-	ReportDate      []string          `json:"reportDate"`
-	Form            []string          `json:"form"`
-	PrimaryDocument []string          `json:"primaryDocument"`
-	Items           []json.RawMessage `json:"items"`
+func (s *Server) preloadSnapshot() {
+	if strings.TrimSpace(s.cfg.OutPath) == "" {
+		return
+	}
+	data, err := os.ReadFile(s.cfg.OutPath)
+	if err != nil {
+		return
+	}
+	var res []models.AnalysisResult
+	if err := json.Unmarshal(data, &res); err != nil || len(res) == 0 {
+		return
+	}
+	s.results = res
+	s.marketCtx = res[0].Market
+	_, _, s.horizonLabel = scoring.NormalizeHorizon(res[0].Forecast.HorizonDays)
 }
 
-// FetchRecentFilings returns the newest SEC filings matching allowedForms.
-func (c *EDGARClient) FetchRecentFilings(ctx context.Context, comp models.Company, allowedForms []string, limit int) ([]models.SECFiling, error) {
-	url := fmt.Sprintf(submissionsURLTemplate, comp.CIK)
+// ListenAndServe starts the localhost HTTP server.
+func (s *Server) ListenAndServe() error {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /", s.handleIndex)
+	mux.HandleFunc("GET /api/state", s.handleState)
+	mux.HandleFunc("GET /api/status", s.handleStatus)
+	mux.HandleFunc("GET /api/models", s.handleModels)
+	mux.HandleFunc("POST /api/watchlist/add", s.handleWatchlistAdd)
+	mux.HandleFunc("POST /api/watchlist/remove", s.handleWatchlistRemove)
+	mux.HandleFunc("POST /api/run", s.handleRun)
+	mux.HandleFunc("GET /api/ledger", s.handleLedger)
+	mux.HandleFunc("GET /api/prediction", s.handlePredictionFile)
+	mux.HandleFunc("POST /api/predictions/apply-audit", s.handleApplyAudit)
+	mux.HandleFunc("GET /api/reviews", s.handleReviewsList)
+	mux.HandleFunc("GET /api/review", s.handleReviewFile)
+	mux.HandleFunc("POST /api/grade", s.handleGrade)
 
-	var resp submissionsResponse
-	if err := c.getJSON(ctx, url, maxSubmissionsBytes, &resp); err != nil {
-		return nil, fmt.Errorf("fetch submissions for %s (%s): %w", comp.Ticker, comp.CIK, err)
+	srv := &http.Server{
+		Addr:              s.cfg.Addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
 	}
+	fmt.Printf("akcje GUI działa pod adresem: http://%s\n", s.cfg.Addr)
+	return srv.ListenAndServe()
+}
 
-	allowed := make(map[string]bool, len(allowedForms))
-	for _, f := range allowedForms {
-		allowed[strings.ToUpper(strings.TrimSpace(f))] = true
+func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
 	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(indexHTML)
+}
 
-	r := resp.Filings.Recent
-	n := len(r.AccessionNumber)
-	cikNoZeros := strings.TrimLeft(comp.CIK, "0")
-	if cikNoZeros == "" {
-		cikNoZeros = "0"
+func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
+	wl, _ := watchlist.Load(s.cfg.WatchlistPath)
+
+	s.mu.Lock()
+	results := s.results
+	prices := make(map[string]float64, len(s.prices))
+	chg4W := make(map[string]float64, len(s.prices))
+	for k, v := range s.prices {
+		if v != nil {
+			prices[k] = v.Price
+			chg4W[k] = v.Return4WPct
+		}
 	}
+	worldNews := s.worldNews
+	market := s.marketCtx
+	running := s.running
+	runSeq := s.runSeq
+	lastErr := s.lastErr
+	logs := append([]string(nil), s.logs...)
+	modelUsed := s.modelUsed
+	hLabel := s.horizonLabel
+	lastReview := s.lastReview
+	s.mu.Unlock()
 
-	out := make([]models.SECFiling, 0, limit)
-	for i := 0; i < n; i++ {
-		if i >= len(r.Form) || i >= len(r.FilingDate) || i >= len(r.PrimaryDocument) {
-			break
-		}
-		form := strings.ToUpper(strings.TrimSpace(r.Form[i]))
-		if len(allowed) > 0 && !allowed[form] {
-			continue
-		}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"watchlist":       wl,
+		"results":         results,
+		"prices":          prices,
+		"changes_4w":      chg4W,
+		"world_news":      worldNews,
+		"market":          market,
+		"models":          analyzer.DefaultModels(),
+		"default_model":   s.cfg.DefaultModel,
+		"model_used":      modelUsed,
+		"horizons":        scoring.SupportedHorizons(),
+		"default_horizon": s.cfg.DefaultHorizon,
+		"horizon_label":   hLabel,
+		"predictions_dir": s.cfg.PredictionsDir,
+		"reports_dir":     s.cfg.ReportsDir,
+		"last_review":     lastReview,
+		"has_gemini_key":  strings.TrimSpace(s.cfg.APIKey) != "",
+		"has_sec_ua":      strings.TrimSpace(s.cfg.UserAgent) != "",
+		"running":         running,
+		"run_seq":         runSeq,
+		"last_error":      lastErr,
+		"logs":            logs,
+	})
+}
 
-		accn := r.AccessionNumber[i]
-		accnNoDash := strings.ReplaceAll(accn, "-", "")
-		primaryDoc := r.PrimaryDocument[i]
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	running := s.running
+	runSeq := s.runSeq
+	lastErr := s.lastErr
+	logs := append([]string(nil), s.logs...)
+	s.mu.Unlock()
 
-		var reportDate string
-		if i < len(r.ReportDate) {
-			reportDate = r.ReportDate[i]
-		}
-		var items []string
-		if i < len(r.Items) {
-			items = parseItems(r.Items[i])
-		}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"running":    running,
+		"run_seq":    runSeq,
+		"last_error": lastErr,
+		"logs":       logs,
+	})
+}
 
-		out = append(out, models.SECFiling{
-			CIK:             comp.CIK,
-			Ticker:          comp.Ticker,
-			AccessionNumber: accn,
-			Form:            form,
-			FilingDate:      r.FilingDate[i],
-			ReportDate:      reportDate,
-			PrimaryDocument: primaryDoc,
-			PrimaryDocURL:   fmt.Sprintf(archiveURLTemplate, cikNoZeros, accnNoDash, primaryDoc),
-			Items:           items,
+func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
+	if strings.TrimSpace(s.cfg.APIKey) == "" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"models":  analyzer.DefaultModels(),
+			"source":  "default",
+			"message": "Brak GEMINI_API_KEY — wyświetlono domyślną listę modeli.",
 		})
-
-		if limit > 0 && len(out) >= limit {
-			break
-		}
+		return
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
 
-	return out, nil
-}
-
-type companyFactsResponse struct {
-	Facts struct {
-		USGAAP map[string]struct {
-			Units map[string][]xbrlFact `json:"units"`
-		} `json:"us-gaap"`
-	} `json:"facts"`
-}
-
-type xbrlFact struct {
-	Start string  `json:"start"`
-	End   string  `json:"end"`
-	Val   float64 `json:"val"`
-	Form  string  `json:"form"`
-	Filed string  `json:"filed"`
-}
-
-// FetchLatestFinancials retrieves the latest single-quarter income statement figures
-// (plus latest balance-sheet cash and long-term debt) from SEC XBRL companyfacts.
-func (c *EDGARClient) FetchLatestFinancials(ctx context.Context, comp models.Company) (*models.FinancialSnapshot, error) {
-	url := fmt.Sprintf(companyFactsURLTemplate, comp.CIK)
-
-	var resp companyFactsResponse
-	if err := c.getJSON(ctx, url, maxFactsBytes, &resp); err != nil {
-		return nil, fmt.Errorf("fetch companyfacts for %s (%s): %w", comp.Ticker, comp.CIK, err)
-	}
-
-	gaap := resp.Facts.USGAAP
-	if len(gaap) == 0 {
-		return nil, fmt.Errorf("no us-gaap facts found for %s", comp.Ticker)
-	}
-
-	snap := &models.FinancialSnapshot{}
-
-	revTags := []string{
-		"RevenueFromContractWithCustomerExcludingAssessedTax",
-		"RevenueFromContractWithCustomerIncludingAssessedTax",
-		"Revenues",
-		"SalesRevenueNet",
-		"SalesRevenueGoodsNet",
-		"RevenuesNetOfInterestExpense",
-		"TotalRevenuesAndOtherIncome",
-	}
-	if revFact, chosenTag, ok := latestQuarterlyFact(gaap, revTags, "USD", true, ""); ok {
-		snap.PeriodEnd = revFact.End
-		snap.Revenue = revFact.Val
-
-		if prior, ok := priorYearQuarterlyFact(gaap[chosenTag].Units["USD"], revFact.End); ok && prior.Val > 0 {
-			snap.RevenueYoYPct = ((revFact.Val - prior.Val) / prior.Val) * 100.0
-		}
-	}
-
-	// Fallback to pre-tax continuing operations income for issuers (e.g. LLY, HOOD)
-	// that do not tag a standalone OperatingIncomeLoss subtotal.
-	opTags := []string{
-		"OperatingIncomeLoss",
-		"IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
-		"IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments",
-	}
-	if opFact, _, ok := latestQuarterlyFact(gaap, opTags, "USD", false, snap.PeriodEnd); ok {
-		snap.OperatingInc = opFact.Val
-		if snap.PeriodEnd == "" {
-			snap.PeriodEnd = opFact.End
-		}
-	}
-	if snap.Revenue > 0 {
-		snap.OperatingMargin = (snap.OperatingInc / snap.Revenue) * 100.0
-	}
-
-	if netFact, _, ok := latestQuarterlyFact(gaap, []string{"NetIncomeLoss"}, "USD", false, snap.PeriodEnd); ok {
-		snap.NetIncome = netFact.Val
-	}
-
-	if epsFact, _, ok := latestQuarterlyFact(gaap, []string{"EarningsPerShareDiluted"}, "USD/shares", false, snap.PeriodEnd); ok {
-		snap.DilutedEPS = epsFact.Val
-	}
-
-	if cashFact, ok := latestInstantFact(gaap, []string{"CashAndCashEquivalentsAtCarryingValue"}, "USD"); ok {
-		snap.CashAndEquiv = cashFact.Val
-	}
-
-	debtTags := []string{
-		"LongTermDebtNoncurrent",
-		"LongTermDebt",
-		"LongTermDebtAndCapitalLeaseObligations",
-		"LongTermDebtAndFinanceLeaseObligations",
-	}
-	if debtFact, ok := latestInstantFact(gaap, debtTags, "USD"); ok {
-		snap.LongTermDebt = debtFact.Val
-	}
-
-	return snap, nil
-}
-
-func (c *EDGARClient) getJSON(ctx context.Context, url string, maxBytes int64, dst any) error {
-	if err := c.waitTurn(ctx); err != nil {
-		return err
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	list, err := analyzer.ListModels(ctx, s.cfg.APIKey)
 	if err != nil {
-		return err
+		writeJSON(w, http.StatusOK, map[string]any{
+			"models":  analyzer.DefaultModels(),
+			"source":  "default",
+			"message": "Nie udało się pobrać modeli z API (" + err.Error() + ") — użyto domyślnej listy.",
+		})
+		return
 	}
-	req.Header.Set("User-Agent", c.userAgent)
-	req.Header.Set("Accept", "application/json")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"models":  list,
+		"source":  "api",
+		"message": fmt.Sprintf("Pobrano %d modeli z Google Gemini API.", len(list)),
+	})
+}
 
-	resp, err := c.httpClient.Do(req)
+func (s *Server) handleWatchlistAdd(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Ticker   string `json:"ticker"`
+		Name     string `json:"name"`
+		Exchange string `json:"exchange"`
+		CIK      string `json:"cik"`
+		Sector   string `json:"sector"`
+		Theme    string `json:"theme"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Nieprawidłowe dane JSON.")
+		return
+	}
+
+	ticker := strings.ToUpper(strings.TrimSpace(req.Ticker))
+	if ticker == "" {
+		writeError(w, http.StatusBadRequest, "Podaj symbol spółki (ticker), np. AAPL lub MSFT.")
+		return
+	}
+
+	list, err := watchlist.Load(s.cfg.WatchlistPath)
+	if err != nil && !os.IsNotExist(err) {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	for _, c := range list {
+		if strings.EqualFold(c.Ticker, ticker) {
+			writeError(w, http.StatusConflict, fmt.Sprintf("Spółka %s jest już na liście.", ticker))
+			return
+		}
+	}
+
+	cik := strings.TrimSpace(req.CIK)
+	name := strings.TrimSpace(req.Name)
+	if cik == "" {
+		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		found, lErr := watchlist.LookupSECCIK(ctx, s.cfg.UserAgent, ticker)
+		cancel()
+		if lErr != nil {
+			writeError(w, http.StatusBadRequest, lErr.Error())
+			return
+		}
+		cik = found.CIK
+		if name == "" {
+			name = found.Name
+		}
+	}
+	if name == "" {
+		name = ticker
+	}
+	exchange := strings.ToUpper(strings.TrimSpace(req.Exchange))
+	if exchange == "" {
+		exchange = "US"
+	}
+
+	list = append(list, models.Company{
+		Ticker:   ticker,
+		Name:     name,
+		Exchange: exchange,
+		CIK:      cik,
+		Sector:   strings.TrimSpace(req.Sector),
+		Theme:    strings.TrimSpace(req.Theme),
+	})
+	if err := watchlist.Save(s.cfg.WatchlistPath, list); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	normalized, _ := watchlist.Load(s.cfg.WatchlistPath)
+	writeJSON(w, http.StatusOK, map[string]any{"watchlist": normalized})
+}
+
+func (s *Server) handleWatchlistRemove(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Ticker string `json:"ticker"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Nieprawidłowe dane JSON.")
+		return
+	}
+	ticker := strings.ToUpper(strings.TrimSpace(req.Ticker))
+	list, err := watchlist.Load(s.cfg.WatchlistPath)
 	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("HTTP %d from %s: %s", resp.StatusCode, url, strings.TrimSpace(string(snippet)))
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
 	}
 
-	limited := io.LimitReader(resp.Body, maxBytes)
-	if err := json.NewDecoder(limited).Decode(dst); err != nil {
-		return fmt.Errorf("decode JSON from %s: %w", url, err)
+	filtered := make([]models.Company, 0, len(list))
+	removed := false
+	for _, c := range list {
+		if strings.EqualFold(c.Ticker, ticker) {
+			removed = true
+			continue
+		}
+		filtered = append(filtered, c)
+	}
+	if !removed {
+		writeError(w, http.StatusNotFound, "Nie znaleziono spółki na liście.")
+		return
+	}
+	if len(filtered) == 0 {
+		writeError(w, http.StatusBadRequest, "Lista nie może być pusta — zostaw co najmniej jedną spółkę.")
+		return
+	}
+	if err := watchlist.Save(s.cfg.WatchlistPath, filtered); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"watchlist": filtered})
+}
+
+func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Model       string `json:"model"`
+		HorizonDays int    `json:"horizon_days"`
+		MacroNote   string `json:"macro_note"`
+		Filings     int    `json:"filings"`
+		Form4Days   int    `json:"form4_days"`
+		NewsMax     int    `json:"news_max"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Nieprawidłowe dane JSON.")
+		return
+	}
+
+	if strings.TrimSpace(s.cfg.UserAgent) == "" {
+		writeError(w, http.StatusBadRequest, "Brak zmiennej środowiskowej SEC_USER_AGENT (np. akcje/0.1 email@domena.pl).")
+		return
+	}
+
+	chosenModel := strings.TrimSpace(req.Model)
+	if chosenModel == "" {
+		chosenModel = s.cfg.DefaultModel
+	}
+	normDays, _, _ := scoring.NormalizeHorizon(req.HorizonDays)
+
+	s.mu.Lock()
+	if s.running {
+		s.mu.Unlock()
+		writeError(w, http.StatusConflict, "Analiza już trwa — poczekaj na zakończenie.")
+		return
+	}
+	s.running = true
+	s.lastErr = ""
+	s.logs = []string{"Rozpoczynam analizę..."}
+	s.runSeq++
+	s.mu.Unlock()
+
+	go s.executeRun(agent.Options{
+		WatchlistPath:  s.cfg.WatchlistPath,
+		UserAgent:      s.cfg.UserAgent,
+		APIKey:         s.cfg.APIKey,
+		Model:          chosenModel,
+		MacroNote:      req.MacroNote,
+		HorizonDays:    normDays,
+		FilingsPerCo:   req.Filings,
+		Form4Days:      req.Form4Days,
+		NewsMax:        req.NewsMax,
+		PredictionsDir: s.cfg.PredictionsDir,
+		ReportsDir:     s.cfg.ReportsDir,
+		OutPath:        s.cfg.OutPath,
+	})
+
+	writeJSON(w, http.StatusAccepted, map[string]any{"status": "started"})
+}
+
+func (s *Server) executeRun(opts agent.Options) {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+	defer cancel()
+
+	appendLog := func(line string) {
+		stamped := time.Now().Format("15:04:05") + "  " + line
+		s.mu.Lock()
+		s.logs = append(s.logs, stamped)
+		if len(s.logs) > 250 {
+			s.logs = s.logs[len(s.logs)-250:]
+		}
+		s.mu.Unlock()
+	}
+
+	res, err := agent.Run(ctx, opts, appendLog)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.running = false
+	s.runSeq++
+	if err != nil {
+		s.lastErr = err.Error()
+		s.logs = append(s.logs, time.Now().Format("15:04:05")+"  BŁĄD: "+err.Error())
+		return
+	}
+	s.results = res.Results
+	s.prices = res.Prices
+	s.worldNews = res.WorldNews
+	s.marketCtx = res.Market
+	s.modelUsed = res.ModelUsed
+	s.horizonLabel = res.HorizonLabel
+	s.lastReview = res.ReviewReportPath
+	s.logs = append(s.logs, fmt.Sprintf("%s  Zakończono: %d spółek (model: %s, horyzont: %s, plików: %d).",
+		time.Now().Format("15:04:05"), len(res.Results), res.ModelUsed, res.HorizonLabel, len(res.SavedFiles)))
+}
+
+func (s *Server) handleLedger(w http.ResponseWriter, r *http.Request) {
+	recs, err := storage.LoadDir(s.cfg.PredictionsDir)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"records": recs,
+		"dir":     s.cfg.PredictionsDir,
+	})
+}
+
+func (s *Server) handlePredictionFile(w http.ResponseWriter, r *http.Request) {
+	name := r.URL.Query().Get("file")
+	rec, err := storage.ReadFile(s.cfg.PredictionsDir, name)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, rec)
+}
+
+type auditPayload struct {
+	SourceModel string            `json:"source_model"`
+	RunDate     string            `json:"run_date"`
+	HorizonDays int               `json:"horizon_days"`
+	Updates     []auditUpdateItem `json:"updates"`
+}
+
+type auditUpdateItem struct {
+	Ticker     string   `json:"ticker"`
+	ProbUp     float64  `json:"prob_up"`
+	TotalScore *float64 `json:"total_score,omitempty"`
+	Confidence string   `json:"confidence,omitempty"`
+	EntryPrice float64  `json:"entry_price,omitempty"`
+	DueDate    string   `json:"due_date,omitempty"`
+	Summary    string   `json:"summary,omitempty"`
+	KeyDrivers []string `json:"key_drivers,omitempty"`
+	KeyRisks   []string `json:"key_risks,omitempty"`
+}
+
+func (s *Server) handleApplyAudit(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Raw string `json:"raw"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "Nieprawidłowe żądanie.")
+		return
+	}
+
+	cleaned := extractJSONBlock(body.Raw)
+	if cleaned == "" {
+		writeError(w, http.StatusBadRequest, "Nie znaleziono bloku JSON we wklejonym tekście.")
+		return
+	}
+
+	var payload auditPayload
+	if err := json.Unmarshal([]byte(cleaned), &payload); err != nil {
+		writeError(w, http.StatusBadRequest, "Błąd składni JSON: "+err.Error())
+		return
+	}
+	if len(payload.Updates) == 0 {
+		writeError(w, http.StatusBadRequest, "Lista `updates` jest pusta.")
+		return
+	}
+
+	modelName := strings.TrimSpace(payload.SourceModel)
+	if modelName == "" {
+		modelName = "audit:gemini-review"
+	} else if !strings.HasPrefix(strings.ToLower(modelName), "audit:") {
+		modelName = "audit:" + modelName
+	}
+
+	existing, err := storage.LoadDir(s.cfg.PredictionsDir)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	now := time.Now().UTC()
+	runTime := now.Format("15:04:05")
+	defaultRunDate := strings.TrimSpace(payload.RunDate)
+	if defaultRunDate == "" {
+		defaultRunDate = now.Format("2006-01-02")
+	}
+
+	var toSave []storage.PredictionRecord
+	var warnings []string
+
+	for _, u := range payload.Updates {
+		ticker := strings.ToUpper(strings.TrimSpace(u.Ticker))
+		if ticker == "" {
+			warnings = append(warnings, "Pominięto wpis bez tickera.")
+			continue
+		}
+
+		probUp := u.ProbUp
+		if probUp > 1.0 && probUp <= 100.0 {
+			probUp /= 100.0
+		}
+		if probUp <= 0 || probUp >= 1 {
+			warnings = append(warnings, fmt.Sprintf("Pominięto %s: nieprawidłowe prob_up (%.3f).", ticker, u.ProbUp))
+			continue
+		}
+		if probUp < 0.01 {
+			probUp = 0.01
+		}
+		if probUp > 0.99 {
+			probUp = 0.99
+		}
+		probUp = math.Round(probUp*1000) / 1000
+		probDown := math.Round((1.0-probUp)*1000) / 1000
+
+		base := findBaselineRecord(existing, ticker, strings.TrimSpace(payload.RunDate), payload.HorizonDays)
+
+		normDays, hTag, hLabel := scoring.NormalizeHorizon(payload.HorizonDays)
+		runDate := defaultRunDate
+		dueDate := u.DueDate
+		entryPrice := u.EntryPrice
+		companyName := ticker
+		totalScore := math.Round(probUp*1000) / 10
+		conf := "medium"
+		var sources []string
+		var drivers, risks []string
+		summary := ""
+
+		if base != nil {
+			normDays, hTag, hLabel = scoring.NormalizeHorizon(base.HorizonDays)
+			runDate = base.RunDate
+			if dueDate == "" {
+				dueDate = base.DueDate
+			}
+			if entryPrice <= 0 {
+				entryPrice = base.EntryPrice
+			}
+			if base.CompanyName != "" {
+				companyName = base.CompanyName
+			}
+			totalScore = base.TotalScore
+			if base.Confidence != "" {
+				conf = base.Confidence
+			}
+			sources = base.Sources
+			drivers = base.KeyDrivers
+			risks = base.KeyRisks
+			summary = base.Summary
+		}
+
+		if dueDate == "" {
+			if rd, pErr := time.Parse("2006-01-02", runDate); pErr == nil {
+				dueDate = rd.AddDate(0, 0, normDays).Format("2006-01-02")
+			} else {
+				dueDate = now.AddDate(0, 0, normDays).Format("2006-01-02")
+			}
+		}
+		if u.TotalScore != nil {
+			sc := *u.TotalScore
+			if sc < 0 {
+				sc = 0
+			}
+			if sc > 100 {
+				sc = 100
+			}
+			totalScore = math.Round(sc*10) / 10
+		}
+		if c := strings.ToLower(strings.TrimSpace(u.Confidence)); c == "low" || c == "medium" || c == "high" {
+			conf = c
+		}
+		if strings.TrimSpace(u.Summary) != "" {
+			summary = strings.TrimSpace(u.Summary)
+		}
+		if len(u.KeyDrivers) > 0 {
+			drivers = u.KeyDrivers
+		}
+		if len(u.KeyRisks) > 0 {
+			risks = u.KeyRisks
+		}
+		if entryPrice <= 0 {
+			warnings = append(warnings, fmt.Sprintf("%s: brak ceny wejścia (plik zapisany, ale nie będzie automatycznie oceniany).", ticker))
+		}
+
+		toSave = append(toSave, storage.PredictionRecord{
+			RunDate:      runDate,
+			RunTime:      runTime,
+			HorizonDays:  normDays,
+			HorizonTag:   hTag,
+			HorizonLabel: hLabel,
+			DueDate:      dueDate,
+			Ticker:       ticker,
+			CompanyName:  companyName,
+			Model:        modelName,
+			EntryPrice:   entryPrice,
+			TotalScore:   totalScore,
+			ProbUp:       probUp,
+			ProbDown:     probDown,
+			Confidence:   conf,
+			Summary:      summary,
+			KeyDrivers:   drivers,
+			KeyRisks:     risks,
+			Sources:      sources,
+		})
+	}
+
+	if len(toSave) == 0 {
+		writeError(w, http.StatusBadRequest, "Nie zapisano żadnej korekty: "+strings.Join(warnings, " "))
+		return
+	}
+
+	paths, err := storage.SaveSeparate(s.cfg.PredictionsDir, toSave)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	recs, _ := storage.LoadDir(s.cfg.PredictionsDir)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"saved_count": len(paths),
+		"saved_files": paths,
+		"warnings":    warnings,
+		"records":     recs,
+	})
+}
+
+func extractJSONBlock(raw string) string {
+	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(s, "```") {
+		if idx := strings.Index(s, "\n"); idx >= 0 {
+			s = s[idx+1:]
+		}
+		if end := strings.LastIndex(s, "```"); end >= 0 {
+			s = s[:end]
+		}
+	}
+	start := strings.Index(s, "{")
+	end := strings.LastIndex(s, "}")
+	if start < 0 || end <= start {
+		return ""
+	}
+	return strings.TrimSpace(s[start : end+1])
+}
+
+func findBaselineRecord(recs []storage.PredictionRecord, ticker, runDate string, horizonDays int) *storage.PredictionRecord {
+	// Pass 1: exact match on ticker + runDate + horizonDays (excluding audit records).
+	for i := range recs {
+		r := &recs[i]
+		if strings.HasPrefix(strings.ToLower(r.Model), "audit:") {
+			continue
+		}
+		if r.Ticker != ticker {
+			continue
+		}
+		if runDate != "" && r.RunDate != runDate {
+			continue
+		}
+		if horizonDays > 0 && r.HorizonDays != horizonDays {
+			continue
+		}
+		return r
+	}
+	// Pass 2: newest non-audit record for this ticker (any date/horizon).
+	for i := range recs {
+		r := &recs[i]
+		if strings.HasPrefix(strings.ToLower(r.Model), "audit:") {
+			continue
+		}
+		if r.Ticker == ticker {
+			return r
+		}
 	}
 	return nil
 }
 
-func (c *EDGARClient) waitTurn(ctx context.Context) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if wait := time.Until(c.lastReq.Add(c.minDelay)); wait > 0 {
-		timer := time.NewTimer(wait)
-		defer timer.Stop()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-timer.C:
-		}
-	}
-	c.lastReq = time.Now()
-	return nil
-}
-
-func latestQuarterlyFact(
-	gaap map[string]struct {
-		Units map[string][]xbrlFact `json:"units"`
-	},
-	tags []string,
-	unit string,
-	mustBePositive bool,
-	preferredEnd string,
-) (xbrlFact, string, bool) {
-	if preferredEnd != "" {
-		if f, tag, ok := pickFactForEnd(gaap, tags, unit, mustBePositive, preferredEnd); ok {
-			return f, tag, true
-		}
-	}
-
-	var best xbrlFact
-	var bestTag string
-	var found bool
-
-	for _, tag := range tags {
-		concept, ok := gaap[tag]
-		if !ok {
-			continue
-		}
-		for _, f := range concept.Units[unit] {
-			if !isReportForm(f.Form) || !isSingleQuarter(f.Start, f.End) {
-				continue
-			}
-			if mustBePositive && f.Val <= 0 {
-				continue
-			}
-			if !found ||
-				f.End > best.End ||
-				(f.End == best.End && f.Filed > best.Filed) ||
-				(f.End == best.End && f.Filed == best.Filed && mustBePositive && f.Val > best.Val) {
-				best = f
-				bestTag = tag
-				found = true
-			}
-		}
-	}
-	return best, bestTag, found
-}
-
-func pickFactForEnd(
-	gaap map[string]struct {
-		Units map[string][]xbrlFact `json:"units"`
-	},
-	tags []string,
-	unit string,
-	mustBePositive bool,
-	targetEnd string,
-) (xbrlFact, string, bool) {
-	for _, tag := range tags {
-		concept, ok := gaap[tag]
-		if !ok {
-			continue
-		}
-		var best xbrlFact
-		var found bool
-		for _, f := range concept.Units[unit] {
-			if !isReportForm(f.Form) || !isSingleQuarter(f.Start, f.End) || f.End != targetEnd {
-				continue
-			}
-			if mustBePositive && f.Val <= 0 {
-				continue
-			}
-			if !found || f.Filed > best.Filed || (f.Filed == best.Filed && mustBePositive && f.Val > best.Val) {
-				best = f
-				found = true
-			}
-		}
-		if found {
-			return best, tag, true
-		}
-	}
-	return xbrlFact{}, "", false
-}
-
-func priorYearQuarterlyFact(facts []xbrlFact, currentEnd string) (xbrlFact, bool) {
-	curDate, err := time.Parse("2006-01-02", currentEnd)
+func (s *Server) handleReviewsList(w http.ResponseWriter, r *http.Request) {
+	files, err := report.ListReviewFiles(s.cfg.ReportsDir)
 	if err != nil {
-		return xbrlFact{}, false
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
 	}
-
-	var best xbrlFact
-	var bestDist float64
-	var found bool
-
-	for _, f := range facts {
-		if !isReportForm(f.Form) || !isSingleQuarter(f.Start, f.End) || f.Val <= 0 {
-			continue
-		}
-		endDate, err := time.Parse("2006-01-02", f.End)
-		if err != nil {
-			continue
-		}
-		daysAgo := curDate.Sub(endDate).Hours() / 24
-		if daysAgo < 340 || daysAgo > 390 {
-			continue
-		}
-
-		dist := daysAgo - 365
-		if dist < 0 {
-			dist = -dist
-		}
-		if !found || dist < bestDist || (dist == bestDist && f.Filed > best.Filed) {
-			best = f
-			bestDist = dist
-			found = true
-		}
-	}
-	return best, found
+	writeJSON(w, http.StatusOK, map[string]any{
+		"dir":   s.cfg.ReportsDir,
+		"files": files,
+	})
 }
 
-func latestInstantFact(
-	gaap map[string]struct {
-		Units map[string][]xbrlFact `json:"units"`
-	},
-	tags []string,
-	unit string,
-) (xbrlFact, bool) {
-	var best xbrlFact
-	var found bool
-
-	for _, tag := range tags {
-		concept, ok := gaap[tag]
-		if !ok {
-			continue
-		}
-		for _, f := range concept.Units[unit] {
-			if f.Start != "" || f.End == "" || !isReportForm(f.Form) {
-				continue
-			}
-			if !found || f.End > best.End || (f.End == best.End && f.Filed > best.Filed) {
-				best = f
-				found = true
-			}
-		}
-	}
-	return best, found
-}
-
-func isReportForm(form string) bool {
-	switch form {
-	case "10-Q", "10-K", "10-Q/A", "10-K/A":
-		return true
-	default:
-		return false
-	}
-}
-
-func isSingleQuarter(start, end string) bool {
-	if start == "" || end == "" {
-		return false
-	}
-	s, err := time.Parse("2006-01-02", start)
+func (s *Server) handleReviewFile(w http.ResponseWriter, r *http.Request) {
+	name := r.URL.Query().Get("file")
+	content, err := report.ReadReviewFile(s.cfg.ReportsDir, name)
 	if err != nil {
-		return false
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
 	}
-	e, err := time.Parse("2006-01-02", end)
-	if err != nil {
-		return false
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if r.URL.Query().Get("download") == "1" {
+		safeName := strings.NewReplacer(`"`, "", "\r", "", "\n", "").Replace(strings.TrimSpace(name))
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, safeName))
 	}
-	days := e.Sub(s).Hours() / 24
-	return days >= 70 && days <= 115
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(content))
 }
 
-func parseItems(raw json.RawMessage) []string {
-	if len(raw) == 0 || string(raw) == "null" {
-		return nil
+func (s *Server) handleGrade(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	defer cancel()
+
+	asOf := time.Now().UTC().Format("2006-01-02")
+	rep, err := storage.GradeDue(ctx, s.cfg.PredictionsDir, asOf, s.market.FetchCloseOnOrAfter)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
 	}
-	var list []string
-	if err := json.Unmarshal(raw, &list); err == nil {
-		return list
-	}
-	var single string
-	if err := json.Unmarshal(raw, &single); err == nil && strings.TrimSpace(single) != "" {
-		return []string{strings.TrimSpace(single)}
-	}
-	return nil
+	recs, _ := storage.LoadDir(s.cfg.PredictionsDir)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"report":  rep,
+		"records": recs,
+		"dir":     s.cfg.PredictionsDir,
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
 }

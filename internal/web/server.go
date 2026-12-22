@@ -15,6 +15,7 @@ import (
 	"github.com/tomik76/akcje/internal/analyzer"
 	"github.com/tomik76/akcje/internal/collector"
 	"github.com/tomik76/akcje/internal/models"
+	"github.com/tomik76/akcje/internal/report"
 	"github.com/tomik76/akcje/internal/scoring"
 	"github.com/tomik76/akcje/internal/storage"
 	"github.com/tomik76/akcje/internal/watchlist"
@@ -28,6 +29,7 @@ type Config struct {
 	Addr           string
 	WatchlistPath  string
 	PredictionsDir string
+	ReportsDir     string
 	OutPath        string
 	UserAgent      string
 	APIKey         string
@@ -47,9 +49,11 @@ type Server struct {
 	logs         []string
 	results      []models.AnalysisResult
 	prices       map[string]*collector.PriceSnapshot
+	worldNews    []models.SourceDocument
 	marketCtx    models.MarketContext
 	modelUsed    string
 	horizonLabel string
+	lastReview   string
 }
 
 // NewServer constructs a Server and preloads the latest saved JSON snapshot if present.
@@ -62,6 +66,9 @@ func NewServer(cfg Config) *Server {
 	}
 	if strings.TrimSpace(cfg.PredictionsDir) == "" {
 		cfg.PredictionsDir = "data/predictions"
+	}
+	if strings.TrimSpace(cfg.ReportsDir) == "" {
+		cfg.ReportsDir = "data/reports"
 	}
 	normDays, _, hLabel := scoring.NormalizeHorizon(cfg.DefaultHorizon)
 	cfg.DefaultHorizon = normDays
@@ -106,6 +113,8 @@ func (s *Server) ListenAndServe() error {
 	mux.HandleFunc("POST /api/run", s.handleRun)
 	mux.HandleFunc("GET /api/ledger", s.handleLedger)
 	mux.HandleFunc("GET /api/prediction", s.handlePredictionFile)
+	mux.HandleFunc("GET /api/reviews", s.handleReviewsList)
+	mux.HandleFunc("GET /api/review", s.handleReviewFile)
 	mux.HandleFunc("POST /api/grade", s.handleGrade)
 
 	srv := &http.Server{
@@ -141,6 +150,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 			chg4W[k] = v.Return4WPct
 		}
 	}
+	worldNews := s.worldNews
 	market := s.marketCtx
 	running := s.running
 	runSeq := s.runSeq
@@ -148,6 +158,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	logs := append([]string(nil), s.logs...)
 	modelUsed := s.modelUsed
 	hLabel := s.horizonLabel
+	lastReview := s.lastReview
 	s.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -155,6 +166,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		"results":         results,
 		"prices":          prices,
 		"changes_4w":      chg4W,
+		"world_news":      worldNews,
 		"market":          market,
 		"models":          analyzer.DefaultModels(),
 		"default_model":   s.cfg.DefaultModel,
@@ -163,6 +175,8 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		"default_horizon": s.cfg.DefaultHorizon,
 		"horizon_label":   hLabel,
 		"predictions_dir": s.cfg.PredictionsDir,
+		"reports_dir":     s.cfg.ReportsDir,
+		"last_review":     lastReview,
 		"has_gemini_key":  strings.TrimSpace(s.cfg.APIKey) != "",
 		"has_sec_ua":      strings.TrimSpace(s.cfg.UserAgent) != "",
 		"running":         running,
@@ -377,6 +391,7 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 		Form4Days:      req.Form4Days,
 		NewsMax:        req.NewsMax,
 		PredictionsDir: s.cfg.PredictionsDir,
+		ReportsDir:     s.cfg.ReportsDir,
 		OutPath:        s.cfg.OutPath,
 	})
 
@@ -391,8 +406,8 @@ func (s *Server) executeRun(opts agent.Options) {
 		stamped := time.Now().Format("15:04:05") + "  " + line
 		s.mu.Lock()
 		s.logs = append(s.logs, stamped)
-		if len(s.logs) > 200 {
-			s.logs = s.logs[len(s.logs)-200:]
+		if len(s.logs) > 250 {
+			s.logs = s.logs[len(s.logs)-250:]
 		}
 		s.mu.Unlock()
 	}
@@ -410,9 +425,11 @@ func (s *Server) executeRun(opts agent.Options) {
 	}
 	s.results = res.Results
 	s.prices = res.Prices
+	s.worldNews = res.WorldNews
 	s.marketCtx = res.Market
 	s.modelUsed = res.ModelUsed
 	s.horizonLabel = res.HorizonLabel
+	s.lastReview = res.ReviewReportPath
 	s.logs = append(s.logs, fmt.Sprintf("%s  Zakończono: %d spółek (model: %s, horyzont: %s, plików: %d).",
 		time.Now().Format("15:04:05"), len(res.Results), res.ModelUsed, res.HorizonLabel, len(res.SavedFiles)))
 }
@@ -437,6 +454,35 @@ func (s *Server) handlePredictionFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, rec)
+}
+
+func (s *Server) handleReviewsList(w http.ResponseWriter, r *http.Request) {
+	files, err := report.ListReviewFiles(s.cfg.ReportsDir)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"dir":   s.cfg.ReportsDir,
+		"files": files,
+	})
+}
+
+func (s *Server) handleReviewFile(w http.ResponseWriter, r *http.Request) {
+	name := r.URL.Query().Get("file")
+	content, err := report.ReadReviewFile(s.cfg.ReportsDir, name)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if r.URL.Query().Get("download") == "1" {
+		safeName := strings.NewReplacer(`"`, "", "\r", "", "\n", "").Replace(strings.TrimSpace(name))
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, safeName))
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(content))
 }
 
 func (s *Server) handleGrade(w http.ResponseWriter, r *http.Request) {

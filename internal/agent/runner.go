@@ -13,6 +13,7 @@ import (
 	"github.com/tomik76/akcje/internal/analyzer"
 	"github.com/tomik76/akcje/internal/collector"
 	"github.com/tomik76/akcje/internal/models"
+	"github.com/tomik76/akcje/internal/report"
 	"github.com/tomik76/akcje/internal/scoring"
 	"github.com/tomik76/akcje/internal/storage"
 	"github.com/tomik76/akcje/internal/watchlist"
@@ -36,24 +37,27 @@ type Options struct {
 	Form4Days      int
 	NewsMax        int
 	PredictionsDir string
+	ReportsDir     string
 	OutPath        string
 }
 
 // RunResult holds the completed outputs of an analysis run.
 type RunResult struct {
-	AsOfDate     string
-	DueDate      string
-	HorizonDays  int
-	HorizonTag   string
-	HorizonLabel string
-	ModelUsed    string
-	Market       models.MarketContext
-	Results      []models.AnalysisResult
-	Prices       map[string]*collector.PriceSnapshot
-	SavedFiles   []string
+	AsOfDate         string
+	DueDate          string
+	HorizonDays      int
+	HorizonTag       string
+	HorizonLabel     string
+	ModelUsed        string
+	Market           models.MarketContext
+	WorldNews        []models.SourceDocument
+	Results          []models.AnalysisResult
+	Prices           map[string]*collector.PriceSnapshot
+	SavedFiles       []string
+	ReviewReportPath string
 }
 
-// Run executes the full SEC + Form 4 + macro + news + LLM + scoring + separate-file save pipeline.
+// Run executes the full SEC + Form 4 + macro + world/company news + LLM + scoring + report pipeline.
 func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, error) {
 	emit := func(format string, args ...any) {
 		if logFn != nil {
@@ -70,6 +74,10 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 	}
 	if opts.NewsMax < 0 {
 		opts.NewsMax = 0
+	}
+	reportsDir := strings.TrimSpace(opts.ReportsDir)
+	if reportsDir == "" && strings.TrimSpace(opts.PredictionsDir) != "" {
+		reportsDir = filepath.Join(filepath.Dir(opts.PredictionsDir), "reports")
 	}
 
 	companies, err := watchlist.Load(opts.WatchlistPath)
@@ -117,6 +125,13 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 		emit("Makro: %s", combinedMacro)
 	}
 
+	worldNews, wnErr := newsClient.FetchWorldNews(ctx, 15)
+	if wnErr != nil {
+		emit("ostrzeżenie (newsy ze świata): %v", wnErr)
+	} else {
+		emit("Wiadomości ze świata / geopolityka: załadowano %d nagłówków.", len(worldNews))
+	}
+
 	now := time.Now().UTC()
 	asOf := now.Format("2006-01-02")
 	runTime := now.Format("15:04:05")
@@ -124,6 +139,8 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 
 	results := make([]models.AnalysisResult, 0, len(companies))
 	prices := make(map[string]*collector.PriceSnapshot, len(companies))
+	newsByTicker := make(map[string][]models.SourceDocument, len(companies))
+	modelByTicker := make(map[string]string, len(companies))
 	predRecords := make([]storage.PredictionRecord, 0, len(companies))
 	llmOK, llmFail := 0, 0
 
@@ -162,7 +179,8 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 			if nErr != nil {
 				emit("  ostrzeżenie (newsy) %s: %v", comp.Ticker, nErr)
 			} else {
-				emit("  załadowano newsy: %d", len(headlines))
+				newsByTicker[comp.Ticker] = headlines
+				emit("  załadowano newsy spółki: %d", len(headlines))
 			}
 		}
 
@@ -204,6 +222,7 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 				Filings:      corpFilings,
 				Latest8KText: snippet8K,
 				News:         headlines,
+				WorldNews:    worldNews,
 				MacroNote:    companyMacro,
 			})
 			if err != nil || sig == nil {
@@ -215,6 +234,7 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 				emit("  LLM OK (%s)", modelUsed)
 			}
 		}
+		modelByTicker[comp.Ticker] = recordModel
 
 		score, forecast, summary := scoring.Evaluate(fin, insider, sig, normDays)
 
@@ -289,6 +309,31 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 		emit("Zapisano %d osobnych plików prognoz w %s (termin oceny: %s).", len(paths), dir, dueDate)
 	}
 
+	reviewPath := ""
+	if reportsDir != "" && len(results) > 0 {
+		rp, rErr := report.WriteReviewReport(reportsDir, report.ReviewInput{
+			AsOfDate:      asOf,
+			RunTime:       runTime,
+			DueDate:       dueDate,
+			HorizonDays:   normDays,
+			HorizonTag:    hTag,
+			HorizonLabel:  hLabel,
+			ModelLabel:    finalModelLabel,
+			Market:        marketCtx,
+			WorldNews:     worldNews,
+			Results:       results,
+			Prices:        prices,
+			NewsByTicker:  newsByTicker,
+			ModelByTicker: modelByTicker,
+		})
+		if rErr != nil {
+			emit("ostrzeżenie (raport .md): %v", rErr)
+		} else {
+			reviewPath = rp
+			emit("Zapisano raport do oceny AI: %s", rp)
+		}
+	}
+
 	if outPath := strings.TrimSpace(opts.OutPath); outPath != "" {
 		if err := writeJSONAtomic(outPath, results); err != nil {
 			return nil, err
@@ -297,16 +342,18 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 	}
 
 	return &RunResult{
-		AsOfDate:     asOf,
-		DueDate:      dueDate,
-		HorizonDays:  normDays,
-		HorizonTag:   hTag,
-		HorizonLabel: hLabel,
-		ModelUsed:    finalModelLabel,
-		Market:       marketCtx,
-		Results:      results,
-		Prices:       prices,
-		SavedFiles:   savedFiles,
+		AsOfDate:         asOf,
+		DueDate:          dueDate,
+		HorizonDays:      normDays,
+		HorizonTag:       hTag,
+		HorizonLabel:     hLabel,
+		ModelUsed:        finalModelLabel,
+		Market:           marketCtx,
+		WorldNews:        worldNews,
+		Results:          results,
+		Prices:           prices,
+		SavedFiles:       savedFiles,
+		ReviewReportPath: reviewPath,
 	}, nil
 }
 

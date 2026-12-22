@@ -23,10 +23,11 @@ const (
 
 var reRetryDelay = regexp.MustCompile(`"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"`)
 
-const systemPrompt = `You are a disciplined equity research analyst evaluating US-listed stocks for the requested time horizon (from 1 day up to 8 weeks) using SEC filings, news, and macro context.
+const systemPrompt = `You are a disciplined equity research analyst evaluating US-listed stocks for the requested time horizon (from 1 day up to 8 weeks) using SEC filings, company news, global geopolitical/conflict headlines, and macro context.
 Rules:
-- Base your assessment strictly on the provided SEC financials, Form 4 insider activity, filing items/text, recent news headlines, and macro note.
-- Calibrate your reasoning to the requested horizon (short horizons emphasize immediate catalysts, news momentum, and macro; longer horizons emphasize earnings/fundamentals and filings).
+- Base your assessment strictly on the provided SEC financials, Form 4 insider activity, filing items/text, company news, global world/geopolitical headlines, and macro indicators.
+- Explicitly consider whether wars, sanctions, tariffs, export controls, energy shocks, or central bank moves affect this company's sector, supply chain, or valuation.
+- Calibrate your reasoning to the requested horizon (short horizons emphasize immediate catalysts, news momentum, geopolitics, and macro; longer horizons emphasize earnings/fundamentals and filings).
 - Treat missing or stale data conservatively (keep scores near 50 when evidence is weak or ambiguous).
 - Be concise and avoid hype. Never claim certainty about price moves.
 - Scores must be between 0 (very bearish) and 100 (very bullish), where 50 is neutral.`
@@ -41,6 +42,7 @@ type CompanyInput struct {
 	Filings      []models.SECFiling
 	Latest8KText string
 	News         []models.SourceDocument
+	WorldNews    []models.SourceDocument
 	MacroNote    string
 }
 
@@ -201,7 +203,6 @@ func (c *Client) postWithRetry(ctx context.Context, url string, body []byte) ([]
 				}
 				lastErr = fmt.Errorf("Gemini HTTP %d: %s", resp.StatusCode, snippet)
 
-				// Do not retry hard quota limits (limit: 0 or exhausted daily quota).
 				if !isRetryableStatus(resp.StatusCode) || isHardQuotaError(snippet) {
 					return nil, lastErr
 				}
@@ -295,6 +296,17 @@ func buildPrompt(in CompanyInput) string {
 		b.WriteString("Macro & Market Context: Not specified (treat macro_fit_score near 50 unless sector exposure strongly implies risk/tailwind).\n")
 	}
 
+	if len(in.WorldNews) > 0 {
+		b.WriteString("\nGlobal World & Geopolitical Headlines (conflicts, policy, trade, macro — last 7 days):\n")
+		for _, doc := range in.WorldNews {
+			dateStr := "recent"
+			if !doc.PublishedAt.IsZero() {
+				dateStr = doc.PublishedAt.Format("2006-01-02")
+			}
+			fmt.Fprintf(&b, "- [%s | %s] %s\n", dateStr, doc.Content, doc.Title)
+		}
+	}
+
 	if in.Financials != nil {
 		f := in.Financials
 		fmt.Fprintf(&b, "\nLatest Single-Quarter XBRL Financials (period end %s):\n", f.PeriodEnd)
@@ -331,7 +343,7 @@ func buildPrompt(in CompanyInput) string {
 	}
 
 	if len(in.News) > 0 {
-		b.WriteString("\nRecent News Headlines (last 14 days):\n")
+		b.WriteString("\nRecent Company News Headlines (last 14 days):\n")
 		for _, doc := range in.News {
 			dateStr := "recent"
 			if !doc.PublishedAt.IsZero() {
@@ -341,7 +353,7 @@ func buildPrompt(in CompanyInput) string {
 		}
 	}
 
-	fmt.Fprintf(&b, "\nScore catalyst_score (near-term catalysts relevant to %s), sentiment_score (filing/news tone & momentum), and macro_fit_score (0-100). Provide a concise 2-3 sentence summary focused on the %s outlook, up to 3 key_drivers, and up to 3 key_risks.", hText, hText)
+	fmt.Fprintf(&b, "\nScore catalyst_score (near-term catalysts relevant to %s), sentiment_score (filing/news tone & momentum), and macro_fit_score (how well the company fits current macro, rates, and global geopolitical risks, 0-100). Provide a concise 2-3 sentence summary focused on the %s outlook, up to 3 key_drivers, and up to 3 key_risks.", hText, hText)
 	return b.String()
 }
 
@@ -351,7 +363,7 @@ func signalSchema() map[string]any {
 		"properties": map[string]any{
 			"catalyst_score":  map[string]any{"type": "NUMBER", "description": "0-100 score for catalysts relevant to target horizon"},
 			"sentiment_score": map[string]any{"type": "NUMBER", "description": "0-100 score for filing/news sentiment and momentum"},
-			"macro_fit_score": map[string]any{"type": "NUMBER", "description": "0-100 score for fit with current macro environment"},
+			"macro_fit_score": map[string]any{"type": "NUMBER", "description": "0-100 score for fit with current macro and geopolitical environment"},
 			"summary":         map[string]any{"type": "STRING", "description": "2-3 concise sentences explaining the outlook"},
 			"key_drivers": map[string]any{
 				"type":  "ARRAY",

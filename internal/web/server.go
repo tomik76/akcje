@@ -117,6 +117,7 @@ func (s *Server) ListenAndServe() error {
 	mux.HandleFunc("POST /api/predictions/apply-audit", s.handleApplyAudit)
 	mux.HandleFunc("GET /api/reviews", s.handleReviewsList)
 	mux.HandleFunc("GET /api/review", s.handleReviewFile)
+	mux.HandleFunc("POST /api/review/run", s.handleRunReview)
 	mux.HandleFunc("POST /api/grade", s.handleGrade)
 
 	srv := &http.Server{
@@ -436,6 +437,48 @@ func (s *Server) executeRun(opts agent.Options) {
 		time.Now().Format("15:04:05"), len(res.Results), res.ModelUsed, res.HorizonLabel, len(res.SavedFiles)))
 }
 
+func (s *Server) handleRunReview(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		File  string `json:"file"`
+		Model string `json:"model"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Nieprawidłowe dane JSON.")
+		return
+	}
+	if strings.TrimSpace(s.cfg.APIKey) == "" {
+		writeError(w, http.StatusBadRequest, "Brak zmiennej środowiskowej GEMINI_API_KEY.")
+		return
+	}
+	mdContent, err := report.ReadReviewFile(s.cfg.ReportsDir, req.File)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	client, err := analyzer.NewClient(s.cfg.APIKey, req.Model)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 180*time.Second)
+	defer cancel()
+
+	out, err := client.ReviewReport(ctx, mdContent)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"model":          out.Model,
+		"audit_markdown": out.AuditMarkdown,
+		"audit_json":     out.AuditJSON,
+		"updates_count":  out.UpdatesCount,
+	})
+}
+
 func (s *Server) handleLedger(w http.ResponseWriter, r *http.Request) {
 	recs, err := storage.LoadDir(s.cfg.PredictionsDir)
 	if err != nil {
@@ -679,7 +722,6 @@ func extractJSONBlock(raw string) string {
 }
 
 func findBaselineRecord(recs []storage.PredictionRecord, ticker, runDate string, horizonDays int) *storage.PredictionRecord {
-	// Pass 1: exact match on ticker + runDate + horizonDays (excluding audit records).
 	for i := range recs {
 		r := &recs[i]
 		if strings.HasPrefix(strings.ToLower(r.Model), "audit:") {
@@ -696,7 +738,6 @@ func findBaselineRecord(recs []storage.PredictionRecord, ticker, runDate string,
 		}
 		return r
 	}
-	// Pass 2: newest non-audit record for this ticker (any date/horizon).
 	for i := range recs {
 		r := &recs[i]
 		if strings.HasPrefix(strings.ToLower(r.Model), "audit:") {

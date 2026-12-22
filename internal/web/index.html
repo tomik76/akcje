@@ -352,9 +352,9 @@
 
   <section id="tab-review" class="section">
     <div class="panel">
-      <h3 style="margin:0 0 6px;font-size:15px;">1. Raport do skopiowania dla Gemini</h3>
+      <h3 style="margin:0 0 6px;font-size:15px;">1. Raport do skopiowania lub audytu</h3>
       <div class="muted" style="margin-bottom:10px;">
-        Ten raport zawiera wszystkie surowe dane biegu (makro, wiadomości ze świata i konflikty, XBRL, Form 4, newsy spółek), czerwone flagi oraz dokładną ocenę modelu bazowego.
+        Domyślnie zawsze ładowany jest najnowszy plik. Zawiera makro, wiadomości ze świata i konflikty, XBRL, Form 4, newsy spółek, czerwone flagi oraz ocenę modelu bazowego.
       </div>
       <div class="filter-row">
         <div style="flex:1;min-width:260px;">
@@ -373,9 +373,32 @@
     </div>
 
     <div class="panel">
-      <h3 style="margin:0 0 6px;font-size:15px;">2. Aktualizacja prognoz (wklej JSON z audytu AI)</h3>
+      <h3 style="margin:0 0 6px;font-size:15px;">2. Audyt wybranego raportu przez Gemini API</h3>
       <div class="muted" style="margin-bottom:10px;">
-        Wklej blok JSON zwrócony przez recenzenta (może zawierać znaczniki <code>```json</code>). Zapisze on <strong>nowe, osobne pliki prognoz</strong> z oznaczeniem <code>audit:gemini-review</code> (dziedzicząc cenę wejścia i termin z oryginalnego biegu), bez nadpisywania wyników modelu bazowego — później porównasz ich trafność i Brier Score w zakładce <strong>Historia plików prognoz</strong>.
+        Lista modeli pobiera się automatycznie z Google Gemini API (jak w głównym panelu). Wynik audytu pojawi się poniżej, a JSON automatycznie wstawi się do sekcji 3 do Twojej weryfikacji przed zapisem.
+      </div>
+      <div class="filter-row">
+        <div style="flex:1;min-width:280px;">
+          <label for="reviewModelSelect">Model recenzenta (API)</label>
+          <div class="model-row">
+            <select id="reviewModelSelect"></select>
+            <button type="button" id="refreshReviewModelsBtn" title="Pobierz aktualną listę modeli z API">Odśwież</button>
+          </div>
+        </div>
+        <div>
+          <button type="button" class="primary" id="runApiReviewBtn">🤖 Wykonaj audyt przez API</button>
+        </div>
+        <div>
+          <span class="muted" id="apiReviewStatus"></span>
+        </div>
+      </div>
+      <pre class="md-preview" id="apiReviewOutput" style="display:none;margin-top:10px;"></pre>
+    </div>
+
+    <div class="panel">
+      <h3 style="margin:0 0 6px;font-size:15px;">3. Aktualizacja prognoz (JSON z audytu API lub wklejony ręcznie)</h3>
+      <div class="muted" style="margin-bottom:10px;">
+        Zapisuje <strong>nowe, osobne pliki prognoz</strong> z oznaczeniem <code>audit:&lt;model&gt;</code> (dziedzicząc cenę wejścia i termin z oryginalnego biegu), bez nadpisywania wyników modelu bazowego.
       </div>
       <textarea id="auditInput" placeholder='{"source_model":"audit:gemini-review","run_date":"2026-12-22","horizon_days":28,"updates":[{"ticker":"VST","prob_up":0.565,"confidence":"medium","summary":"..."}]}'></textarea>
       <div class="row-actions">
@@ -458,13 +481,49 @@ async function api(url, opts = {}) {
 }
 
 function populateModels(models, preferred) {
-  const sel = document.getElementById('modelSelect');
-  let saved = '';
-  try { saved = localStorage.getItem('akcje_model') || ''; } catch {}
-  const prev = sel.value || saved || preferred || 'gemini-3.5-flash-lite';
-  sel.innerHTML = models.map(m => `<option value="${esc(m.id)}">${esc(m.label || m.id)}</option>`).join('');
-  if (models.some(m => m.id === prev)) sel.value = prev;
-  else if (preferred && models.some(m => m.id === preferred)) sel.value = preferred;
+  const optsHTML = models.map(m => `<option value="${esc(m.id)}">${esc(m.label || m.id)}</option>`).join('');
+
+  // Main scanner model dropdown
+  const mainSel = document.getElementById('modelSelect');
+  let savedMain = '';
+  try { savedMain = localStorage.getItem('akcje_model') || ''; } catch {}
+  const prevMain = mainSel.value || savedMain || preferred || 'gemini-3.5-flash-lite';
+  mainSel.innerHTML = optsHTML;
+  if (models.some(m => m.id === prevMain)) mainSel.value = prevMain;
+  else if (preferred && models.some(m => m.id === preferred)) mainSel.value = preferred;
+
+  // Reviewer API model dropdown (defaults to stronger model when available)
+  const revSel = document.getElementById('reviewModelSelect');
+  let savedRev = '';
+  try { savedRev = localStorage.getItem('akcje_review_model') || ''; } catch {}
+  const prevRev = revSel.value || savedRev;
+  revSel.innerHTML = optsHTML;
+  if (prevRev && models.some(m => m.id === prevRev)) {
+    revSel.value = prevRev;
+  } else {
+    const pickOrder = ['gemini-3.8-flash', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', preferred || 'gemini-3.5-flash-lite'];
+    const best = pickOrder.find(id => models.some(m => m.id === id));
+    if (best) revSel.value = best;
+  }
+}
+
+async function refreshModelsFromAPI(silent = false) {
+  const b1 = document.getElementById('refreshModelsBtn');
+  const b2 = document.getElementById('refreshReviewModelsBtn');
+  b1.disabled = true;
+  b2.disabled = true;
+  try {
+    const res = await api('/api/models');
+    populateModels(res.models || [], state.data?.default_model);
+    if (!silent) {
+      showNotice(res.message || 'Odświeżono listę modeli.', res.source === 'api' ? 'ok' : '');
+    }
+  } catch (e) {
+    if (!silent) showNotice(e.message, 'err');
+  } finally {
+    b1.disabled = false;
+    b2.disabled = false;
+  }
 }
 
 function populateHorizons(horizons, defDays) {
@@ -812,8 +871,8 @@ async function loadReviews() {
     document.getElementById('reviewContent').textContent = 'Brak wygenerowanych raportów. Uruchom analizę.';
     return;
   }
-sel.innerHTML = files.map(f => `<option value="${esc(f)}">${esc(f)}</option>`).join('');
-  sel.value = files[0]; // lista z backendu jest już posortowana od najnowszego
+  sel.innerHTML = files.map(f => `<option value="${esc(f)}">${esc(f)}</option>`).join('');
+  sel.value = files[0];
   await loadSelectedReview(sel.value);
 }
 
@@ -870,6 +929,9 @@ async function loadState() {
   if (!state.modelsLoaded) {
     populateModels(d.models || [], d.default_model);
     state.modelsLoaded = true;
+    if (d.has_gemini_key) {
+      refreshModelsFromAPI(true);
+    }
   }
   if (!state.horizonLoaded) {
     populateHorizons(d.horizons || [], d.default_horizon);
@@ -905,6 +967,9 @@ document.querySelectorAll('.tab').forEach(tab => {
 document.getElementById('modelSelect').addEventListener('change', e => {
   try { localStorage.setItem('akcje_model', e.target.value); } catch {}
 });
+document.getElementById('reviewModelSelect').addEventListener('change', e => {
+  try { localStorage.setItem('akcje_review_model', e.target.value); } catch {}
+});
 document.getElementById('horizonSelect').addEventListener('change', e => {
   try { localStorage.setItem('akcje_horizon', e.target.value); } catch {}
 });
@@ -913,6 +978,9 @@ document.getElementById('filterModel').addEventListener('change', renderLedgerVi
 document.getElementById('filterTicker').addEventListener('input', renderLedgerView);
 document.getElementById('reviewSelect').addEventListener('change', e => loadSelectedReview(e.target.value));
 
+document.getElementById('refreshModelsBtn').addEventListener('click', () => refreshModelsFromAPI(false));
+document.getElementById('refreshReviewModelsBtn').addEventListener('click', () => refreshModelsFromAPI(false));
+
 document.getElementById('copyReviewBtn').addEventListener('click', async () => {
   if (!state.currentReviewText) { showNotice('Brak raportu do skopiowania.', 'err'); return; }
   try {
@@ -920,6 +988,40 @@ document.getElementById('copyReviewBtn').addEventListener('click', async () => {
     showNotice('Skopiowano cały raport — możesz go od razu wkleić do rozmowy z Gemini.', 'ok');
   } catch {
     showNotice('Przeglądarka zablokowała schowek — użyj przycisku „Pobierz .md”.', 'err');
+  }
+});
+
+document.getElementById('runApiReviewBtn').addEventListener('click', async () => {
+  const file = document.getElementById('reviewSelect').value;
+  const model = document.getElementById('reviewModelSelect').value;
+  const statusEl = document.getElementById('apiReviewStatus');
+  const outEl = document.getElementById('apiReviewOutput');
+  if (!file) { showNotice('Najpierw wybierz plik raportu.', 'err'); return; }
+  if (!state.data?.has_gemini_key) { showNotice('Brak GEMINI_API_KEY — ustaw zmienną środowiskową.', 'err'); return; }
+
+  const btn = document.getElementById('runApiReviewBtn');
+  btn.disabled = true;
+  btn.textContent = '⏳ Trwa audyt API...';
+  statusEl.textContent = `Wysyłam ${file} do ${model}...`;
+  showNotice('');
+
+  try {
+    const res = await api('/api/review/run', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({file, model})
+    });
+    outEl.textContent = res.audit_markdown || '(brak opisu)';
+    outEl.style.display = 'block';
+    document.getElementById('auditInput').value = res.audit_json || '';
+    statusEl.textContent = `Gotowe (${res.model}, korekt: ${res.updates_count}).`;
+    showNotice(`Audyt API zakończony (${res.model}). Sprawdź JSON w sekcji 3 i kliknij „Zapisz zaktualizowane prognozy”.`, 'ok');
+  } catch (e) {
+    statusEl.textContent = '';
+    showNotice('Błąd audytu API: ' + e.message, 'err');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '🤖 Wykonaj audyt przez API';
   }
 });
 
@@ -955,20 +1057,6 @@ document.getElementById('applyAuditBtn').addEventListener('click', async () => {
 document.getElementById('toggleLogsBtn').addEventListener('click', () => {
   state.logsForced = !state.logsForced;
   document.getElementById('logsPanel').style.display = state.logsForced ? 'block' : 'none';
-});
-
-document.getElementById('refreshModelsBtn').addEventListener('click', async () => {
-  const btn = document.getElementById('refreshModelsBtn');
-  btn.disabled = true;
-  try {
-    const res = await api('/api/models');
-    populateModels(res.models || [], state.data?.default_model);
-    showNotice(res.message || 'Odświeżono listę modeli.', res.source === 'api' ? 'ok' : '');
-  } catch (e) {
-    showNotice(e.message, 'err');
-  } finally {
-    btn.disabled = false;
-  }
 });
 
 document.getElementById('runBtn').addEventListener('click', async () => {

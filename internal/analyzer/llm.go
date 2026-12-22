@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tomik76/akcje/internal/models"
@@ -56,14 +57,18 @@ type Signal struct {
 	KeyRisks       []string `json:"key_risks"`
 }
 
-// Client calls the Gemini generateContent REST API with structured JSON output.
+// Client calls the Gemini generateContent REST API with RPM pacing and structured JSON output.
 type Client struct {
 	apiKey     string
 	model      string
 	httpClient *http.Client
+	minDelay   time.Duration
+
+	mu      sync.Mutex
+	lastReq time.Time
 }
 
-// NewClient constructs a Gemini REST client. If model is empty, DefaultModel is used.
+// NewClient constructs a Gemini REST client with per-model RPM pacing.
 func NewClient(apiKey, model string) (*Client, error) {
 	key := strings.TrimSpace(apiKey)
 	if key == "" {
@@ -77,7 +82,17 @@ func NewClient(apiKey, model string) (*Client, error) {
 		apiKey:     key,
 		model:      m,
 		httpClient: &http.Client{Timeout: 45 * time.Second},
+		minDelay:   minDelayForModel(m),
 	}, nil
+}
+
+// minDelayForModel paces calls below Free-Tier RPM limits:
+// ~13.3 RPM for flash-lite (limit 15) and ~4.6 RPM for stronger models (limit 5).
+func minDelayForModel(model string) time.Duration {
+	if strings.Contains(strings.ToLower(model), "flash-lite") {
+		return 4500 * time.Millisecond
+	}
+	return 13 * time.Second
 }
 
 // Model returns the configured Gemini model ID.
@@ -172,12 +187,35 @@ func (c *Client) AnalyzeCompany(ctx context.Context, in CompanyInput) (*Signal, 
 	return &sig, nil
 }
 
+func (c *Client) waitTurn(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.minDelay > 0 && !c.lastReq.IsZero() {
+		if wait := time.Until(c.lastReq.Add(c.minDelay)); wait > 0 {
+			timer := time.NewTimer(wait)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+	c.lastReq = time.Now()
+	return nil
+}
+
 func (c *Client) postWithRetry(ctx context.Context, url string, body []byte) ([]byte, error) {
 	const maxAttempts = 4
 	backoff := 2 * time.Second
 	var lastErr error
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if err := c.waitTurn(ctx); err != nil {
+			return nil, err
+		}
+
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 		if err != nil {
 			return nil, err

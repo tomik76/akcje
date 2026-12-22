@@ -161,19 +161,30 @@ func (c *EDGARClient) FetchLatestFinancials(ctx context.Context, comp models.Com
 
 	revTags := []string{
 		"RevenueFromContractWithCustomerExcludingAssessedTax",
+		"RevenueFromContractWithCustomerIncludingAssessedTax",
 		"Revenues",
 		"SalesRevenueNet",
+		"SalesRevenueGoodsNet",
+		"RevenuesNetOfInterestExpense",
+		"TotalRevenuesAndOtherIncome",
 	}
-	if revFact, chosenTag, ok := latestQuarterlyFact(gaap, revTags, "USD"); ok {
+	if revFact, chosenTag, ok := latestQuarterlyFact(gaap, revTags, "USD", true, ""); ok {
 		snap.PeriodEnd = revFact.End
 		snap.Revenue = revFact.Val
 
-		if prior, ok := priorYearQuarterlyFact(gaap[chosenTag].Units["USD"], revFact.End); ok && prior.Val != 0 {
+		if prior, ok := priorYearQuarterlyFact(gaap[chosenTag].Units["USD"], revFact.End); ok && prior.Val > 0 {
 			snap.RevenueYoYPct = ((revFact.Val - prior.Val) / prior.Val) * 100.0
 		}
 	}
 
-	if opFact, _, ok := latestQuarterlyFact(gaap, []string{"OperatingIncomeLoss"}, "USD"); ok {
+	// Fallback to pre-tax continuing operations income for issuers (e.g. LLY, HOOD)
+	// that do not tag a standalone OperatingIncomeLoss subtotal.
+	opTags := []string{
+		"OperatingIncomeLoss",
+		"IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
+		"IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments",
+	}
+	if opFact, _, ok := latestQuarterlyFact(gaap, opTags, "USD", false, snap.PeriodEnd); ok {
 		snap.OperatingInc = opFact.Val
 		if snap.PeriodEnd == "" {
 			snap.PeriodEnd = opFact.End
@@ -183,11 +194,11 @@ func (c *EDGARClient) FetchLatestFinancials(ctx context.Context, comp models.Com
 		snap.OperatingMargin = (snap.OperatingInc / snap.Revenue) * 100.0
 	}
 
-	if netFact, _, ok := latestQuarterlyFact(gaap, []string{"NetIncomeLoss"}, "USD"); ok {
+	if netFact, _, ok := latestQuarterlyFact(gaap, []string{"NetIncomeLoss"}, "USD", false, snap.PeriodEnd); ok {
 		snap.NetIncome = netFact.Val
 	}
 
-	if epsFact, _, ok := latestQuarterlyFact(gaap, []string{"EarningsPerShareDiluted"}, "USD/shares"); ok {
+	if epsFact, _, ok := latestQuarterlyFact(gaap, []string{"EarningsPerShareDiluted"}, "USD/shares", false, snap.PeriodEnd); ok {
 		snap.DilutedEPS = epsFact.Val
 	}
 
@@ -199,6 +210,7 @@ func (c *EDGARClient) FetchLatestFinancials(ctx context.Context, comp models.Com
 		"LongTermDebtNoncurrent",
 		"LongTermDebt",
 		"LongTermDebtAndCapitalLeaseObligations",
+		"LongTermDebtAndFinanceLeaseObligations",
 	}
 	if debtFact, ok := latestInstantFact(gaap, debtTags, "USD"); ok {
 		snap.LongTermDebt = debtFact.Val
@@ -260,7 +272,15 @@ func latestQuarterlyFact(
 	},
 	tags []string,
 	unit string,
+	mustBePositive bool,
+	preferredEnd string,
 ) (xbrlFact, string, bool) {
+	if preferredEnd != "" {
+		if f, tag, ok := pickFactForEnd(gaap, tags, unit, mustBePositive, preferredEnd); ok {
+			return f, tag, true
+		}
+	}
+
 	var best xbrlFact
 	var bestTag string
 	var found bool
@@ -274,7 +294,13 @@ func latestQuarterlyFact(
 			if !isReportForm(f.Form) || !isSingleQuarter(f.Start, f.End) {
 				continue
 			}
-			if !found || f.End > best.End || (f.End == best.End && f.Filed > best.Filed) {
+			if mustBePositive && f.Val <= 0 {
+				continue
+			}
+			if !found ||
+				f.End > best.End ||
+				(f.End == best.End && f.Filed > best.Filed) ||
+				(f.End == best.End && f.Filed == best.Filed && mustBePositive && f.Val > best.Val) {
 				best = f
 				bestTag = tag
 				found = true
@@ -282,6 +308,41 @@ func latestQuarterlyFact(
 		}
 	}
 	return best, bestTag, found
+}
+
+func pickFactForEnd(
+	gaap map[string]struct {
+		Units map[string][]xbrlFact `json:"units"`
+	},
+	tags []string,
+	unit string,
+	mustBePositive bool,
+	targetEnd string,
+) (xbrlFact, string, bool) {
+	for _, tag := range tags {
+		concept, ok := gaap[tag]
+		if !ok {
+			continue
+		}
+		var best xbrlFact
+		var found bool
+		for _, f := range concept.Units[unit] {
+			if !isReportForm(f.Form) || !isSingleQuarter(f.Start, f.End) || f.End != targetEnd {
+				continue
+			}
+			if mustBePositive && f.Val <= 0 {
+				continue
+			}
+			if !found || f.Filed > best.Filed || (f.Filed == best.Filed && mustBePositive && f.Val > best.Val) {
+				best = f
+				found = true
+			}
+		}
+		if found {
+			return best, tag, true
+		}
+	}
+	return xbrlFact{}, "", false
 }
 
 func priorYearQuarterlyFact(facts []xbrlFact, currentEnd string) (xbrlFact, bool) {
@@ -295,7 +356,7 @@ func priorYearQuarterlyFact(facts []xbrlFact, currentEnd string) (xbrlFact, bool
 	var found bool
 
 	for _, f := range facts {
-		if !isReportForm(f.Form) || !isSingleQuarter(f.Start, f.End) {
+		if !isReportForm(f.Form) || !isSingleQuarter(f.Start, f.End) || f.Val <= 0 {
 			continue
 		}
 		endDate, err := time.Parse("2006-01-02", f.End)

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -19,6 +20,8 @@ const (
 	googleRSSFmt = "https://news.google.com/rss/search?q=%s&hl=en-US&gl=US&ceid=US:en"
 	maxRSSBytes  = 2 << 20
 )
+
+var reOptionChainNoise = regexp.MustCompile(`(?i)\b[a-z]{1,5}\d{6}[cp]\d{5,8}\b|\b(call|put)\s*\(|\boptions?\s+chain\b|\binteractive stock chart\b|\bstock options\b|\bstock price, news, quote and history\b`)
 
 var worldFeeds = []struct {
 	Name string
@@ -82,7 +85,7 @@ type rssFeed struct {
 }
 
 // FetchCompanyNews merges Yahoo Finance per-ticker RSS and Google News RSS headlines
-// from the past 14 days, deduplicates them, and returns up to maxItems newest stories.
+// from the past 14 days, filtering out option-chain junk pages and deduplicating.
 func (n *NewsClient) FetchCompanyNews(ctx context.Context, comp models.Company, maxItems int) ([]models.SourceDocument, error) {
 	if maxItems <= 0 {
 		maxItems = 8
@@ -94,7 +97,12 @@ func (n *NewsClient) FetchCompanyNews(ctx context.Context, comp models.Company, 
 
 	yahooURL := fmt.Sprintf(yahooRSSFmt, url.QueryEscape(comp.Ticker))
 	if docs, err := n.fetchRSS(ctx, yahooURL, "Yahoo Finance", "news", cutoff); err == nil {
-		combined = append(combined, docs...)
+		for _, d := range docs {
+			if isCompanyNewsNoise(d.Title) {
+				continue
+			}
+			combined = append(combined, d)
+		}
 	} else {
 		errs = append(errs, "yahoo: "+err.Error())
 	}
@@ -102,7 +110,12 @@ func (n *NewsClient) FetchCompanyNews(ctx context.Context, comp models.Company, 
 	query := fmt.Sprintf("(%s OR %q) stock when:14d", comp.Ticker, comp.Name)
 	googleURL := fmt.Sprintf(googleRSSFmt, url.QueryEscape(query))
 	if docs, err := n.fetchRSS(ctx, googleURL, "Google News", "news", cutoff); err == nil {
-		combined = append(combined, docs...)
+		for _, d := range docs {
+			if isCompanyNewsNoise(d.Title) {
+				continue
+			}
+			combined = append(combined, d)
+		}
 	} else {
 		errs = append(errs, "google: "+err.Error())
 	}
@@ -236,6 +249,10 @@ func dedupeAndCap(items []models.SourceDocument, maxItems int) []models.SourceDo
 		}
 	}
 	return out
+}
+
+func isCompanyNewsNoise(title string) bool {
+	return reOptionChainNoise.MatchString(title)
 }
 
 func isWorldNoise(title string) bool {

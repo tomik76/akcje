@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/tomik76/akcje/internal/collector"
 	"github.com/tomik76/akcje/internal/models"
@@ -100,11 +101,13 @@ func buildMarkdown(in ReviewInput) string {
 
 	fmt.Fprintf(&b, "# Raport do szerszej oceny AI — akcje (%s | %s)\n\n", in.AsOfDate, in.HorizonLabel)
 	b.WriteString("> **Instrukcja dla recenzenta (Gemini):**\n")
-	b.WriteString("> Przeanalizuj krytycznie poniższe wyniki wygenerowane przez słabszy model (np. `gemini-3.5-flash-lite`).\n")
+	b.WriteString("> Przeanalizuj krytycznie poniższe wyniki wygenerowane przez słabszy model.\n")
 	b.WriteString("> 1. Wskaż konflikty logiczne między surowymi danymi (XBRL, Form 4, 8-K, newsy spółek, newsy ze świata/konflikty, stopy % / VIX) a oceną modelu.\n")
-	b.WriteString("> 2. Sprawdź, czy model nie zignorował ryzyk geopolitycznych, ceł, kontroli eksportu, szoków surowcowych albo koncentracji sektorowej.\n")
-	b.WriteString("> 3. Wyłap przeszacowane prawdopodobieństwa, przestarzałe raporty finansowe, wiersze `fallback:` oraz potencjalne „łapanie spadającego noża” lub gonienie rajdu.\n")
-	b.WriteString("> 4. Na końcu podaj krótką listę **najbardziej wrażliwych spółek**, **3 największe ślepe punkty raportu** oraz **konkretne sugestie korekty oceny**.\n\n")
+	b.WriteString("> 2. Sprawdź ryzyka geopolityczne, cła, kontrolę eksportu, szoki surowcowe, M&A/rozwodnienie oraz ukrytą koncentrację na motywie AI.\n")
+	b.WriteString("> 3. Wyłap przeszacowane prawdopodobieństwa, przestarzałe raporty finansowe, wiersze `fallback:` oraz gonienie rajdu / łapanie spadającego noża.\n")
+	b.WriteString("> 4. Na końcu zwróć **gotowy blok JSON** do wklejenia w zakładce `Raport do oceny AI` w aplikacji `akcje`:\n")
+	fmt.Fprintf(&b, "> `{\"source_model\":\"audit:gemini-review\",\"run_date\":\"%s\",\"horizon_days\":%d,\"updates\":[{\"ticker\":\"VST\",\"prob_up\":0.56,\"total_score\":60.0,\"confidence\":\"medium\",\"summary\":\"...\",\"key_drivers\":[\"...\"],\"key_risks\":[\"...\"]}]}`\n\n",
+		in.AsOfDate, in.HorizonDays)
 
 	b.WriteString("## 1. Metadane biegu\n")
 	fmt.Fprintf(&b, "- **Data i godzina (UTC):** %s %s\n", in.AsOfDate, in.RunTime)
@@ -250,6 +253,8 @@ func buildRedFlags(in ReviewInput) []string {
 
 	var fallbackTickers []string
 	sectorCounts := make(map[string]int)
+	aiThemeCount := 0
+	allBullish := len(in.Results) >= 5
 
 	for _, r := range in.Results {
 		t := r.Company.Ticker
@@ -260,13 +265,22 @@ func buildRedFlags(in ReviewInput) []string {
 		if sec != "" {
 			sectorCounts[sec]++
 		}
+		if isAITheme(r.Company.Sector + " " + r.Company.Theme) {
+			aiThemeCount++
+		}
+		if r.Forecast.ProbUp < 0.55 {
+			allBullish = false
+		}
 	}
 
 	if len(fallbackTickers) > 0 {
 		flags = append(flags, fmt.Sprintf("**Brak odpowiedzi LLM (fallback na 50.0):** %s", strings.Join(fallbackTickers, ", ")))
 	}
+	if allBullish {
+		flags = append(flags, "**Systemowy optymizm modelu:** wszystkie spółki na liście dostały szansę ↑ >= 55%.")
+	}
 	if in.Market.TenYearYield >= 4.8 {
-		flags = append(flags, fmt.Sprintf("**Presja stóp procentowych:** rentowność 10Y wynosi **%.2f%%** — spółki growth/high-beta mogą być wrażliwe na wyceny.", in.Market.TenYearYield))
+		flags = append(flags, fmt.Sprintf("**Presja stóp procentowych:** rentowność 10Y wynosi **%.2f%%** — spółki growth/zadłużone mogą być wrażliwe na wyceny.", in.Market.TenYearYield))
 	}
 	if in.Market.VIXLevel >= 25 {
 		flags = append(flags, fmt.Sprintf("**Podwyższona zmienność (VIX %.2f):** wyższe ryzyko szumu cenowego, zwłaszcza w krótkich horyzontach.", in.Market.VIXLevel))
@@ -277,6 +291,9 @@ func buildRedFlags(in ReviewInput) []string {
 				flags = append(flags, fmt.Sprintf("**Koncentracja sektorowa:** `%s` stanowi %d/%d spółek na liście (wysoka korelacja ryzyka).", sec, cnt, len(in.Results)))
 			}
 		}
+		if float64(aiThemeCount)/float64(len(in.Results)) >= 0.4 {
+			flags = append(flags, fmt.Sprintf("**Ukryta koncentracja motywu AI/chmura/chipy:** **%d/%d** spółek zależy od cyklu CapEx AI i regulacji USA.", aiThemeCount, len(in.Results)))
+		}
 	}
 
 	for _, r := range in.Results {
@@ -284,6 +301,11 @@ func buildRedFlags(in ReviewInput) []string {
 		if r.Financials == nil {
 			flags = append(flags, fmt.Sprintf("**%s:** brak danych kwartalnych XBRL (fundamenty ustawione neutralnie).", t))
 		} else {
+			if r.Financials.Revenue <= 0 {
+				flags = append(flags, fmt.Sprintf("**%s:** podejrzenie błędu XBRL — przychody `<= $0`.", t))
+			} else if r.Financials.OperatingMargin == 0 {
+				flags = append(flags, fmt.Sprintf("**%s:** podejrzenie błędu XBRL — marża operacyjna wynosi dokładnie `0.0%%`.", t))
+			}
 			if pe, err := time.Parse("2006-01-02", r.Financials.PeriodEnd); err == nil && !now.IsZero() {
 				if age := int(now.Sub(pe).Hours() / 24); age > 135 {
 					flags = append(flags, fmt.Sprintf("**%s:** potencjalnie stary raport XBRL (koniec okresu %s, %d dni temu).", t, r.Financials.PeriodEnd, age))
@@ -302,7 +324,9 @@ func buildRedFlags(in ReviewInput) []string {
 			if ps.Return4WPct <= -10 && r.Score.Sentiment >= 70 {
 				flags = append(flags, fmt.Sprintf("**%s:** kurs spadł `%+.1f%%` w 4T przy optymistycznym sentymencie (%.1f) — ryzyko „łapania spadającego noża”.", t, ps.Return4WPct, r.Score.Sentiment))
 			}
-			if ps.Return4WPct >= 20 && r.Score.Catalysts >= 70 {
+			if ps.Return4WPct >= 25 {
+				flags = append(flags, fmt.Sprintf("**%s:** silny rajd `%+.1f%%` w 4T — sprawdź ryzyko realizacji zysków / przegrzania.", t, ps.Return4WPct))
+			} else if ps.Return4WPct >= 20 && r.Score.Catalysts >= 70 {
 				flags = append(flags, fmt.Sprintf("**%s:** silny rajd `%+.1f%%` w 4T przy wysokich katalizatorach (%.1f) — sprawdź ryzyko realizacji zysków.", t, ps.Return4WPct, r.Score.Catalysts))
 			}
 		}
@@ -314,6 +338,24 @@ func buildRedFlags(in ReviewInput) []string {
 	}
 
 	return flags
+}
+
+func isAITheme(text string) bool {
+	low := strings.ToLower(text)
+	fields := strings.FieldsFunc(low, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	tokens := map[string]bool{
+		"ai": true, "chip": true, "chips": true, "silicon": true,
+		"semiconductor": true, "semiconductors": true, "hbm": true,
+		"cyber": true, "cybersecurity": true, "cloud": true, "datacenter": true,
+	}
+	for _, f := range fields {
+		if tokens[f] {
+			return true
+		}
+	}
+	return strings.Contains(low, "data center") || strings.Contains(low, "data-center")
 }
 
 func formatUSD(v float64) string {

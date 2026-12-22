@@ -47,9 +47,13 @@
     .controls { display: grid; grid-template-columns: 1.8fr 150px 1.6fr repeat(3, 84px); gap: 10px; align-items: end; }
     @media (max-width: 1040px) { .controls { grid-template-columns: 1fr 1fr; } }
     label { display: block; font-size: 11px; color: var(--muted); margin-bottom: 4px; text-transform: uppercase; letter-spacing: .4px; }
-    input, select {
+    input, select, textarea {
       width: 100%; background: var(--card2); color: var(--text);
       border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 13px;
+    }
+    textarea {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px; min-height: 170px; resize: vertical;
     }
     .row-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; align-items: center; }
     button, a.btn {
@@ -80,7 +84,7 @@
       font-size: 12px; white-space: pre-wrap; word-break: break-word; color: #c7d4e5;
     }
     .logs { max-height: 210px; overflow-y: auto; }
-    .md-preview { max-height: 620px; overflow-y: auto; margin: 0; }
+    .md-preview { max-height: 460px; overflow-y: auto; margin: 0; }
     .tabs { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
     .tab { padding: 8px 16px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); color: var(--muted); font-weight: 600; font-size: 13px; cursor: pointer; }
     .tab.active { background: var(--accent); border-color: var(--accent); color: #fff; }
@@ -303,6 +307,12 @@
           </select>
         </div>
         <div>
+          <label for="filterModel">Filtr modelu (porównanie)</label>
+          <select id="filterModel">
+            <option value="">Wszystkie</option>
+          </select>
+        </div>
+        <div>
           <label for="filterTicker">Filtr spółki (ticker)</label>
           <input id="filterTicker" placeholder="np. NVDA">
         </div>
@@ -342,8 +352,9 @@
 
   <section id="tab-review" class="section">
     <div class="panel">
+      <h3 style="margin:0 0 6px;font-size:15px;">1. Raport do skopiowania dla Gemini</h3>
       <div class="muted" style="margin-bottom:10px;">
-        Ten raport zawiera wszystkie surowe dane biegu (makro, wiadomości ze świata i konflikty, XBRL, Form 4, newsy spółek), czerwone flagi oraz dokładną ocenę modelu bazowego — gotowy do wklejenia lub przesłania tutaj do szerszego audytu.
+        Ten raport zawiera wszystkie surowe dane biegu (makro, wiadomości ze świata i konflikty, XBRL, Form 4, newsy spółek), czerwone flagi oraz dokładną ocenę modelu bazowego.
       </div>
       <div class="filter-row">
         <div style="flex:1;min-width:260px;">
@@ -359,6 +370,18 @@
         </div>
       </div>
       <pre class="md-preview" id="reviewContent">Brak wygenerowanych raportów. Uruchom analizę.</pre>
+    </div>
+
+    <div class="panel">
+      <h3 style="margin:0 0 6px;font-size:15px;">2. Aktualizacja prognoz (wklej JSON z audytu AI)</h3>
+      <div class="muted" style="margin-bottom:10px;">
+        Wklej blok JSON zwrócony przez recenzenta (może zawierać znaczniki <code>```json</code>). Zapisze on <strong>nowe, osobne pliki prognoz</strong> z oznaczeniem <code>audit:gemini-review</code> (dziedzicząc cenę wejścia i termin z oryginalnego biegu), bez nadpisywania wyników modelu bazowego — później porównasz ich trafność i Brier Score w zakładce <strong>Historia plików prognoz</strong>.
+      </div>
+      <textarea id="auditInput" placeholder='{"source_model":"audit:gemini-review","run_date":"2026-12-22","horizon_days":28,"updates":[{"ticker":"VST","prob_up":0.565,"confidence":"medium","summary":"..."}]}'></textarea>
+      <div class="row-actions">
+        <button type="button" class="primary" id="applyAuditBtn">💾 Zapisz zaktualizowane prognozy</button>
+        <span class="muted" id="auditStatus"></span>
+      </div>
     </div>
   </section>
 
@@ -453,6 +476,18 @@ function populateHorizons(horizons, defDays) {
   try { saved = localStorage.getItem('akcje_horizon') || ''; } catch {}
   const target = saved || String(defDays || 28);
   if ([...sel.options].some(o => o.value === target)) sel.value = target;
+}
+
+function populateModelFilter(recs) {
+  const sel = document.getElementById('filterModel');
+  const prev = sel.value;
+  const set = new Set();
+  for (const r of recs) {
+    if (r.model) set.add(r.model);
+  }
+  const list = [...set].sort();
+  sel.innerHTML = '<option value="">Wszystkie</option>' + list.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
+  if (list.includes(prev)) sel.value = prev;
 }
 
 function renderBadges(d) {
@@ -666,10 +701,12 @@ function computeStats(recs) {
 
 function renderLedgerView() {
   const fH = document.getElementById('filterHorizon').value;
+  const fM = document.getElementById('filterModel').value;
   const fT = document.getElementById('filterTicker').value.trim().toUpperCase();
 
   const filtered = state.allRecords.filter(r => {
     if (fH && String(r.horizon_days || 28) !== fH) return false;
+    if (fM && String(r.model || '') !== fM) return false;
     if (fT && !String(r.ticker || '').toUpperCase().includes(fT)) return false;
     return true;
   });
@@ -706,12 +743,13 @@ function renderLedgerView() {
     const retCls = r.graded ? (r.return_pct > 0 ? 'pos' : 'neg') : '';
     const brierStr = r.graded ? Number(r.brier_score).toFixed(4) : '—';
     const selCls = r.file_name === state.selectedFile ? 'selected' : '';
+    const mdlCls = String(r.model || '').startsWith('audit:') ? 'style="color:#86efac;"' : 'class="muted"';
     return `<tr class="clickable ${selCls}" data-file="${esc(r.file_name)}">
       <td>${esc(r.run_date)}</td>
       <td><span class="pill tag">${esc(tag)}</span></td>
       <td>${esc(r.due_date)}</td>
       <td><strong>${esc(r.ticker)}</strong></td>
-      <td class="muted">${esc(r.model)}</td>
+      <td ${mdlCls}>${esc(r.model)}</td>
       <td>${esc(entryStr)}</td>
       <td>${(Number(r.prob_up)*100).toFixed(1)}%</td>
       <td>${status}</td>
@@ -852,6 +890,7 @@ async function loadState() {
 async function loadLedger() {
   const payload = await api('/api/ledger');
   state.allRecords = payload.records || [];
+  populateModelFilter(state.allRecords);
   renderLedgerView();
 }
 
@@ -871,6 +910,7 @@ document.getElementById('horizonSelect').addEventListener('change', e => {
   try { localStorage.setItem('akcje_horizon', e.target.value); } catch {}
 });
 document.getElementById('filterHorizon').addEventListener('change', renderLedgerView);
+document.getElementById('filterModel').addEventListener('change', renderLedgerView);
 document.getElementById('filterTicker').addEventListener('input', renderLedgerView);
 document.getElementById('reviewSelect').addEventListener('change', e => loadSelectedReview(e.target.value));
 
@@ -881,6 +921,35 @@ document.getElementById('copyReviewBtn').addEventListener('click', async () => {
     showNotice('Skopiowano cały raport — możesz go od razu wkleić do rozmowy z Gemini.', 'ok');
   } catch {
     showNotice('Przeglądarka zablokowała schowek — użyj przycisku „Pobierz .md”.', 'err');
+  }
+});
+
+document.getElementById('applyAuditBtn').addEventListener('click', async () => {
+  const raw = document.getElementById('auditInput').value.trim();
+  const statusEl = document.getElementById('auditStatus');
+  if (!raw) { showNotice('Wklej najpierw JSON z korektą od AI.', 'err'); return; }
+  const btn = document.getElementById('applyAuditBtn');
+  btn.disabled = true;
+  statusEl.textContent = 'Zapisuję...';
+  try {
+    const res = await api('/api/predictions/apply-audit', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({raw})
+    });
+    state.allRecords = res.records || [];
+    populateModelFilter(state.allRecords);
+    renderLedgerView();
+    const warnTxt = (res.warnings && res.warnings.length) ? ' Uwagi: ' + res.warnings.join('; ') : '';
+    statusEl.textContent = `Zapisano ${res.saved_count} osobnych plików.`;
+    showNotice(`Zapisano ${res.saved_count} skorygowanych prognoz (model audit:*).${warnTxt}`, 'ok');
+    document.getElementById('auditInput').value = '';
+    document.querySelector('.tab[data-tab="history"]').click();
+  } catch (e) {
+    statusEl.textContent = '';
+    showNotice(e.message, 'err');
+  } finally {
+    btn.disabled = false;
   }
 });
 
@@ -933,6 +1002,7 @@ document.getElementById('gradeBtn').addEventListener('click', async () => {
   try {
     const res = await api('/api/grade', {method: 'POST'});
     state.allRecords = res.records || [];
+    populateModelFilter(state.allRecords);
     renderLedgerView();
     document.querySelector('.tab[data-tab="history"]').click();
     showNotice(`Nowo ocenione: ${res.report.NewlyGraded} | Łącznie ocenione: ${res.report.TotalGraded} | Oczekujące: ${res.report.PendingCount}`, 'ok');

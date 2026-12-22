@@ -263,6 +263,12 @@ func horizonText(days int) string {
 	switch days {
 	case 1:
 		return "1-day (next trading session)"
+	case 2:
+		return "2-day (2 calendar days)"
+	case 3:
+		return "3-day (3 calendar days)"
+	case 4:
+		return "4-day (4 calendar days)"
 	case 7:
 		return "1-week (7 calendar days)"
 	case 14:

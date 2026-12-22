@@ -18,6 +18,9 @@ type HorizonOption struct {
 func SupportedHorizons() []HorizonOption {
 	return []HorizonOption{
 		{Days: 1, Tag: "1d", Label: "1 dzień (1d)"},
+		{Days: 2, Tag: "2d", Label: "2 dni (2d)"},
+		{Days: 3, Tag: "3d", Label: "3 dni (3d)"},
+		{Days: 4, Tag: "4d", Label: "4 dni (4d)"},
 		{Days: 7, Tag: "1w", Label: "1 tydzień (1w)"},
 		{Days: 14, Tag: "2w", Label: "2 tygodnie (2w)"},
 		{Days: 28, Tag: "4w", Label: "4 tygodnie (4w)"},
@@ -30,6 +33,12 @@ func NormalizeHorizon(days int) (normDays int, tag string, labelPL string) {
 	switch days {
 	case 1:
 		return 1, "1d", "1 dzień"
+	case 2:
+		return 2, "2d", "2 dni"
+	case 3:
+		return 3, "3d", "3 dni"
+	case 4:
+		return 4, "4d", "4 dni"
 	case 7:
 		return 7, "1w", "1 tydzień"
 	case 14:
@@ -60,6 +69,21 @@ func profileForHorizon(days int) horizonProfile {
 		return horizonProfile{
 			wFund: 0.10, wInsider: 0.05, wCat: 0.35, wSent: 0.30, wMacro: 0.20,
 			slope: 0.015, minProbUp: 0.40, maxProbUp: 0.60,
+		}
+	case 2:
+		return horizonProfile{
+			wFund: 0.11, wInsider: 0.06, wCat: 0.34, wSent: 0.29, wMacro: 0.20,
+			slope: 0.017, minProbUp: 0.39, maxProbUp: 0.61,
+		}
+	case 3:
+		return horizonProfile{
+			wFund: 0.13, wInsider: 0.07, wCat: 0.33, wSent: 0.28, wMacro: 0.19,
+			slope: 0.018, minProbUp: 0.38, maxProbUp: 0.62,
+		}
+	case 4:
+		return horizonProfile{
+			wFund: 0.15, wInsider: 0.08, wCat: 0.33, wSent: 0.26, wMacro: 0.18,
+			slope: 0.020, minProbUp: 0.37, maxProbUp: 0.63,
 		}
 	case 7:
 		return horizonProfile{

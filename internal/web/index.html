@@ -812,9 +812,8 @@ async function loadReviews() {
     document.getElementById('reviewContent').textContent = 'Brak wygenerowanych raportów. Uruchom analizę.';
     return;
   }
-  const prev = sel.value;
-  sel.innerHTML = files.map(f => `<option value="${esc(f)}">${esc(f)}</option>`).join('');
-  if (files.includes(prev)) sel.value = prev;
+sel.innerHTML = files.map(f => `<option value="${esc(f)}">${esc(f)}</option>`).join('');
+  sel.value = files[0]; // lista z backendu jest już posortowana od najnowszego
   await loadSelectedReview(sel.value);
 }
 

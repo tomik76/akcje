@@ -25,7 +25,7 @@
       color: var(--text);
       line-height: 1.45;
     }
-    .wrap { max-width: 1280px; margin: 0 auto; padding: 18px 20px 40px; }
+    .wrap { max-width: 1360px; margin: 0 auto; padding: 18px 20px 40px; }
     header {
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
       gap: 12px; margin-bottom: 16px;
@@ -102,7 +102,7 @@
     .section.active { display: block; }
     .table-wrap { overflow-x: auto; }
     table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { padding: 10px 9px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }
+    th, td { padding: 10px 8px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }
     th { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .4px; }
     tbody tr.clickable { cursor: pointer; }
     tbody tr.clickable:hover { background: #1b2431; }
@@ -112,9 +112,9 @@
     .pill.medium { background: #261d0c; color: #fcd34d; border: 1px solid #6b4e16; }
     .pill.low { background: #2a1414; color: #fca5a5; border: 1px solid #5f2121; }
     .pill.tag { background: #182334; color: #93c5fd; border: 1px solid #2b456e; }
-    .bar-bg { width: 86px; height: 8px; border-radius: 99px; background: #263142; overflow: hidden; display: inline-block; vertical-align: middle; margin-right: 6px; }
+    .bar-bg { width: 78px; height: 8px; border-radius: 99px; background: #263142; overflow: hidden; display: inline-block; vertical-align: middle; margin-right: 6px; }
     .bar-fill { height: 100%; background: var(--accent); }
-    .prob-bar { width: 104px; height: 10px; border-radius: 99px; overflow: hidden; display: flex; background: var(--red); margin-top: 3px; }
+    .prob-bar { width: 96px; height: 10px; border-radius: 99px; overflow: hidden; display: flex; background: var(--red); margin-top: 3px; }
     .prob-up { height: 100%; background: var(--green); }
     .pos { color: #86efac; }
     .neg { color: #fca5a5; }
@@ -135,6 +135,7 @@
     .stat .k { font-size: 11px; color: var(--muted); text-transform: uppercase; }
     .stat .v { font-size: 22px; font-weight: 700; margin-top: 4px; }
     .muted { color: var(--muted); font-size: 12px; }
+    .q-meta { font-size: 10px; color: var(--muted); margin-top: 2px; }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
     .disclaimer { text-align: center; color: var(--muted); font-size: 11px; margin-top: 24px; }
   </style>
@@ -144,7 +145,7 @@
   <header>
     <div class="brand">
       <h1>akcje</h1>
-      <span>Analiza spółek USA (SEC + Form 4 + Makro + Świat/Konflikty + Gemini)</span>
+      <span>Analiza spółek USA (SEC + Form 4 + Makro + Świat/Konflikty + Gemini + ANU QRNG)</span>
     </div>
     <div class="badges" id="badges"></div>
   </header>
@@ -214,11 +215,13 @@
     </div>
     <div class="row-actions">
       <button type="button" class="primary" id="runBtn">▶ Uruchom analizę</button>
+      <button type="button" id="quantumBtn">🎲 Losuj kwantowo (ANU)</button>
       <button type="button" id="gradeBtn">✓ Oceń zaległe prognozy</button>
       <button type="button" id="toggleLogsBtn">Pokaż/ukryj logi</button>
       <span class="muted" id="runInfo"></span>
     </div>
-    <div id="macroBar" class="macro" style="margin-top:12px;"></div>
+    <div id="quantumInfo" class="muted" style="margin-top:8px;"></div>
+    <div id="macroBar" class="macro" style="margin-top:8px;"></div>
     <details class="world-box" id="worldDetails" style="display:none;">
       <summary id="worldSummary">Wiadomości ze świata i geopolityka</summary>
       <ul id="worldNewsList"></ul>
@@ -253,10 +256,11 @@
             <th>Sentym.</th>
             <th>Netto F4</th>
             <th>Pewność</th>
+            <th>Decyzja (ANU)</th>
           </tr>
         </thead>
         <tbody id="rankingBody">
-          <tr><td colspan="11" class="muted">Brak wyników. Kliknij „Uruchom analizę”.</td></tr>
+          <tr><td colspan="12" class="muted">Brak wyników. Kliknij „Uruchom analizę”.</td></tr>
         </tbody>
       </table>
     </div>
@@ -445,7 +449,7 @@
   </section>
 
   <div class="disclaimer">
-    Narzędzie ma charakter wyłącznie informacyjny i analityczny — nie stanowi porady inwestycyjnej ani rekomendacji.
+    Narzędzie ma charakter wyłącznie informacyjny i analityczny — nie stanowi porady inwestycyjnej ani rekomendacji. Losowanie kwantowe ANU służy wyłącznie jako mechanizm losowego wyboru ważony prawdopodobieństwem.
   </div>
 </div>
 
@@ -672,8 +676,20 @@ function renderBadges(d) {
   document.getElementById('badges').innerHTML = [
     `<span class="badge ${d.has_gemini_key ? 'ok' : 'warn'}">Gemini API: ${d.has_gemini_key ? 'aktywne' : 'brak klucza'}</span>`,
     `<span class="badge ${d.has_sec_ua ? 'ok' : 'warn'}">SEC User-Agent: ${d.has_sec_ua ? 'OK' : 'brak'}</span>`,
+    `<span class="badge ${d.has_anu_key ? 'ok' : ''}">ANU QRNG: ${d.has_anu_key ? 'klucz AQN' : 'legacy (1/min)'}</span>`,
     `<span class="badge">tylko localhost</span>`
   ].join('');
+}
+
+function renderQuantumInfo(d) {
+  const el = document.getElementById('quantumInfo');
+  if (!d.quantum_source) {
+    el.textContent = '';
+    return;
+  }
+  let txt = `🎲 Kwantowe losowanie (${d.quantum_at || '-'}): źródło = ${d.quantum_source}`;
+  if (d.quantum_warning) txt += ` — uwaga: ${d.quantum_warning}`;
+  el.textContent = txt;
 }
 
 function renderMacro(m) {
@@ -718,12 +734,15 @@ function renderRanking(d) {
   const results = d.results || [];
   const prices = d.prices || {};
   const chgs = d.changes_4w || {};
+  const qMap = d.quantum || {};
+
   document.getElementById('runInfo').textContent = results.length
     ? `Ostatni bieg: ${d.model_used || '-'} | Horyzont: ${d.horizon_label || '4 tygodnie'} | Spółek: ${results.length}`
     : '';
+  renderQuantumInfo(d);
 
   if (!results.length) {
-    body.innerHTML = '<tr><td colspan="11" class="muted">Brak wyników. Kliknij „Uruchom analizę”.</td></tr>';
+    body.innerHTML = '<tr><td colspan="12" class="muted">Brak wyników. Kliknij „Uruchom analizę”.</td></tr>';
     document.getElementById('detailCard').style.display = 'none';
     return;
   }
@@ -742,6 +761,18 @@ function renderRanking(d) {
     const f4Cls = netF4 > 0 ? 'pos' : (netF4 < 0 ? 'neg' : '');
     const conf = r.forecast.confidence || 'low';
     const selCls = t === state.selectedTicker ? 'selected' : '';
+
+    const q = qMap[t];
+    let qCell = '<span class="muted">—</span>';
+    if (q) {
+      const isBuy = q.decision === 'KUP';
+      const cmp = isBuy ? '<' : '≥';
+      const probPct = (Number(q.prob_up) * 100).toFixed(1);
+      const rollPct = Number(q.roll_pct).toFixed(1);
+      qCell = `<span class="pill ${isBuy ? 'high' : 'low'}">${esc(q.decision)}</span>` +
+              `<div class="q-meta" title="Surowa liczba uint16: ${esc(q.raw_value)} | Źródło: ${esc(q.source)}">${esc(rollPct)}% ${cmp} ${esc(probPct)}%</div>`;
+    }
+
     return `<tr class="clickable ${selCls}" data-ticker="${esc(t)}">
       <td><strong>${esc(t)}</strong><div class="muted">${esc(r.company.name)}</div></td>
       <td>${esc(priceStr)}</td>
@@ -757,6 +788,7 @@ function renderRanking(d) {
       <td>${Number(r.score.sentiment).toFixed(1)}</td>
       <td class="${f4Cls}">${esc(fmtUSD(netF4))}</td>
       <td><span class="pill ${esc(conf)}">${esc(confLabel(conf))}</span></td>
+      <td>${qCell}</td>
     </tr>`;
   }).join('');
 
@@ -1032,7 +1064,7 @@ function startPolling() {
         if (st.last_error) {
           showNotice('Błąd analizy: ' + st.last_error, 'err');
         } else if (st.run_seq !== state.lastSeq) {
-          showNotice('Analiza zakończona — zapisano pliki prognoz oraz raport do oceny AI.', 'ok');
+          showNotice('Analiza zakończona — zapisano pliki prognoz, raport AI oraz decyzje kwantowe.', 'ok');
         }
         state.lastSeq = st.run_seq;
         await loadState();
@@ -1122,6 +1154,28 @@ document.getElementById('reviewSelect').addEventListener('change', e => loadSele
 
 document.getElementById('refreshModelsBtn').addEventListener('click', () => refreshModelsFromAPI(false));
 document.getElementById('refreshReviewModelsBtn').addEventListener('click', () => refreshModelsFromAPI(false));
+
+document.getElementById('quantumBtn').addEventListener('click', async () => {
+  const btn = document.getElementById('quantumBtn');
+  btn.disabled = true;
+  btn.textContent = '⏳ Losuję w Australii...';
+  try {
+    const res = await api('/api/quantum/roll', {method: 'POST'});
+    state.data.quantum = res.quantum;
+    state.data.quantum_source = res.quantum_source;
+    state.data.quantum_warning = res.quantum_warning;
+    state.data.quantum_at = res.quantum_at;
+    renderRanking(state.data);
+    const kind = String(res.quantum_source || '').includes('ANU') ? 'ok' : '';
+    const extra = res.quantum_warning ? ` (${res.quantum_warning})` : '';
+    showNotice(`Wylosowano decyzje KUP/NIE — źródło: ${res.quantum_source}${extra}`, kind);
+  } catch (e) {
+    showNotice(e.message, 'err');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '🎲 Losuj kwantowo (ANU)';
+  }
+});
 
 document.getElementById('copyReviewBtn').addEventListener('click', async () => {
   if (!state.currentReviewText) { showNotice('Brak raportu do skopiowania.', 'err'); return; }

@@ -79,9 +79,7 @@
     #notice { display: none; padding: 10px 14px; border-radius: 8px; font-size: 13px; margin-bottom: 12px; border: 1px solid var(--border); background: var(--card2); }
     #notice.err { border-color: #7f2929; background: #2b1414; color: #fecaca; }
     #notice.ok { border-color: #1f5c37; background: #102619; color: #bbf7d0; }
-    #fallbackCard {
-      display: none; border-color: #b45309; background: #261a08; color: #fde68a;
-    }
+    #fallbackCard { display: none; border-color: #b45309; background: #261a08; color: #fde68a; }
     #fallbackCard h3 { margin: 0 0 6px; font-size: 15px; color: #fcd34d; }
     #fallbackCard .err-snippet {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;
@@ -128,8 +126,8 @@
     .subcard a:hover { text-decoration: underline; }
     .add-grid { display: grid; grid-template-columns: 110px 1.6fr 110px 130px 1fr 1.2fr auto; gap: 8px; align-items: end; }
     @media (max-width: 1040px) { .add-grid { grid-template-columns: 1fr 1fr; } }
-    .filter-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; margin-bottom: 12px; }
-    .filter-row > div { min-width: 150px; }
+    .filter-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; margin-bottom: 10px; }
+    .filter-row > div { min-width: 155px; }
     .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-bottom: 14px; }
     .stat { background: var(--card2); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
     .stat .k { font-size: 11px; color: var(--muted); text-transform: uppercase; }
@@ -215,13 +213,11 @@
     </div>
     <div class="row-actions">
       <button type="button" class="primary" id="runBtn">▶ Uruchom analizę</button>
-      <button type="button" id="quantumBtn">🎲 Losuj kwantowo (ANU)</button>
       <button type="button" id="gradeBtn">✓ Oceń zaległe prognozy</button>
       <button type="button" id="toggleLogsBtn">Pokaż/ukryj logi</button>
       <span class="muted" id="runInfo"></span>
     </div>
-    <div id="quantumInfo" class="muted" style="margin-top:8px;"></div>
-    <div id="macroBar" class="macro" style="margin-top:8px;"></div>
+    <div id="macroBar" class="macro" style="margin-top:10px;"></div>
     <details class="world-box" id="worldDetails" style="display:none;">
       <summary id="worldSummary">Wiadomości ze świata i geopolityka</summary>
       <ul id="worldNewsList"></ul>
@@ -234,37 +230,55 @@
   </div>
 
   <div class="tabs">
-    <div class="tab active" data-tab="ranking">Ranking (bieżący)</div>
+    <div class="tab active" data-tab="ranking">Ranking i losowanie</div>
     <div class="tab" data-tab="watchlist">Spółki (Watchlist)</div>
     <div class="tab" data-tab="history">Historia plików prognoz</div>
     <div class="tab" data-tab="review">Raport do oceny AI</div>
   </div>
 
   <section id="tab-ranking" class="section active">
+    <div class="panel">
+      <div class="filter-row">
+        <div>
+          <label for="rankHorizon">Horyzont</label>
+          <select id="rankHorizon"></select>
+        </div>
+        <div>
+          <label for="rankDate">Data prognozy</label>
+          <select id="rankDate"></select>
+        </div>
+        <div style="flex:1;min-width:230px;">
+          <label for="rankModel">Model / wersja prognozy</label>
+          <select id="rankModel"></select>
+        </div>
+        <div>
+          <button type="button" class="primary" id="rankQuantumBtn">🎲 Losuj kwantowo (ANU)</button>
+        </div>
+      </div>
+      <div class="muted" id="rankInfo">Brak zapisanych prognoz. Uruchom analizę, aby utworzyć pliki w data/predictions.</div>
+    </div>
+
     <div class="panel table-wrap">
       <table id="rankingTable">
         <thead>
           <tr>
             <th>Spółka</th>
-            <th>Cena</th>
-            <th>4 tyg.</th>
+            <th>Horyzont</th>
+            <th>Wejście</th>
             <th>Wynik</th>
             <th>Szansa ↑ / ↓</th>
-            <th>Fund.</th>
-            <th>Insider</th>
-            <th>Kataliz.</th>
-            <th>Sentym.</th>
-            <th>Netto F4</th>
             <th>Pewność</th>
+            <th>Model</th>
+            <th>Status</th>
             <th>Decyzja (ANU)</th>
           </tr>
         </thead>
         <tbody id="rankingBody">
-          <tr><td colspan="12" class="muted">Brak wyników. Kliknij „Uruchom analizę”.</td></tr>
+          <tr><td colspan="9" class="muted">Brak załadowanych prognoz.</td></tr>
         </tbody>
       </table>
     </div>
-    <div id="detailCard" class="panel" style="display:none;"></div>
+    <div id="rankDetailCard" class="panel" style="display:none;"></div>
   </section>
 
   <section id="tab-watchlist" class="section">
@@ -456,8 +470,10 @@
 <script>
 const state = {
   data: null,
-  selectedTicker: null,
   allRecords: [],
+  quantum: {},
+  currentRankFiles: [],
+  selectedRankFile: null,
   selectedFile: null,
   pollTimer: null,
   lastSeq: -1,
@@ -480,16 +496,6 @@ function safeURL(u) {
   return /^https?:\/\//i.test(s) ? s : '';
 }
 
-function fmtUSD(v) {
-  const n = Number(v || 0);
-  const sign = n < 0 ? '-' : '';
-  const a = Math.abs(n);
-  if (a >= 1e9) return `${sign}$${(a/1e9).toFixed(2)}B`;
-  if (a >= 1e6) return `${sign}$${(a/1e6).toFixed(1)}M`;
-  if (a >= 1e3) return `${sign}$${(a/1e3).toFixed(0)}K`;
-  return `${sign}$${a.toFixed(0)}`;
-}
-
 function confLabel(c) {
   if (c === 'high') return 'wysoka';
   if (c === 'medium') return 'średnia';
@@ -505,6 +511,17 @@ function horizonTag(days) {
   if (days === 14) return '2w';
   if (days === 56) return '8w';
   return '4w';
+}
+
+function horizonLabelPL(days) {
+  if (days === 1) return '1 dzień (1d)';
+  if (days === 2) return '2 dni (2d)';
+  if (days === 3) return '3 dni (3d)';
+  if (days === 4) return '4 dni (4d)';
+  if (days === 7) return '1 tydzień (1w)';
+  if (days === 14) return '2 tygodnie (2w)';
+  if (days === 56) return '8 tygodni (8w)';
+  return '4 tygodnie (4w)';
 }
 
 function showNotice(msg, kind = '') {
@@ -681,17 +698,6 @@ function renderBadges(d) {
   ].join('');
 }
 
-function renderQuantumInfo(d) {
-  const el = document.getElementById('quantumInfo');
-  if (!d.quantum_source) {
-    el.textContent = '';
-    return;
-  }
-  let txt = `🎲 Kwantowe losowanie (${d.quantum_at || '-'}): źródło = ${d.quantum_source}`;
-  if (d.quantum_warning) txt += ` — uwaga: ${d.quantum_warning}`;
-  el.textContent = txt;
-}
-
 function renderMacro(m) {
   const bar = document.getElementById('macroBar');
   if (!m || (!m.macro_summary && !m.sp500_trend && !m.vix_level && !m.ten_year_yield)) {
@@ -729,40 +735,146 @@ function renderLogs(logs, running) {
   if (running || state.logsForced) panel.style.display = 'block';
 }
 
-function renderRanking(d) {
-  const body = document.getElementById('rankingBody');
-  const results = d.results || [];
-  const prices = d.prices || {};
-  const chgs = d.changes_4w || {};
-  const qMap = d.quantum || {};
+// === TAB 1: Ranking i losowanie z zapisanych plików ===
+function syncRankSelectors(preferredGroup = null) {
+  const recs = state.allRecords || [];
+  const hSel = document.getElementById('rankHorizon');
+  const dSel = document.getElementById('rankDate');
+  const mSel = document.getElementById('rankModel');
+  const qBtn = document.getElementById('rankQuantumBtn');
 
-  document.getElementById('runInfo').textContent = results.length
-    ? `Ostatni bieg: ${d.model_used || '-'} | Horyzont: ${d.horizon_label || '4 tygodnie'} | Spółek: ${results.length}`
-    : '';
-  renderQuantumInfo(d);
-
-  if (!results.length) {
-    body.innerHTML = '<tr><td colspan="12" class="muted">Brak wyników. Kliknij „Uruchom analizę”.</td></tr>';
-    document.getElementById('detailCard').style.display = 'none';
+  if (!recs.length) {
+    hSel.innerHTML = '';
+    dSel.innerHTML = '';
+    mSel.innerHTML = '';
+    qBtn.disabled = true;
+    state.currentRankFiles = [];
+    renderRankingTable([]);
     return;
   }
 
-  body.innerHTML = results.map(r => {
-    const t = r.company.ticker;
-    const p = prices[t];
-    const ch = chgs[t];
-    const priceStr = p ? `$${Number(p).toFixed(2)}` : '—';
-    const chStr = (ch !== undefined) ? `${ch >= 0 ? '+' : ''}${Number(ch).toFixed(1)}%` : '—';
-    const chCls = ch > 0 ? 'pos' : (ch < 0 ? 'neg' : '');
-    const sc = Number(r.score.total_score || 0);
-    const up = Number(r.forecast.prob_up || 0) * 100;
-    const dn = Number(r.forecast.prob_down || 0) * 100;
-    const netF4 = r.insider ? r.insider.net_value_usd : 0;
-    const f4Cls = netF4 > 0 ? 'pos' : (netF4 < 0 ? 'neg' : '');
-    const conf = r.forecast.confidence || 'low';
-    const selCls = t === state.selectedTicker ? 'selected' : '';
+  // Distinct horizons sorted ascending
+  const hCounts = new Map();
+  for (const r of recs) {
+    const h = Number(r.horizon_days || 28);
+    hCounts.set(h, (hCounts.get(h) || 0) + 1);
+  }
+  const hList = [...hCounts.keys()].sort((a, b) => a - b);
 
-    const q = qMap[t];
+  const prevH = preferredGroup ? String(preferredGroup.horizon_days) : hSel.value;
+  hSel.innerHTML = hList.map(h => `<option value="${esc(h)}">${esc(horizonLabelPL(h))} — ${esc(hCounts.get(h))} pl.</option>`).join('');
+  if (prevH && hList.includes(Number(prevH))) {
+    hSel.value = prevH;
+  } else {
+    hSel.value = String(recs[0].horizon_days || 28);
+  }
+
+  syncRankDatesAndModels(preferredGroup);
+}
+
+function syncRankDatesAndModels(preferredGroup = null) {
+  const recs = state.allRecords || [];
+  const hVal = Number(document.getElementById('rankHorizon').value);
+  const dSel = document.getElementById('rankDate');
+
+  const matchingH = recs.filter(r => Number(r.horizon_days || 28) === hVal);
+  const dateSet = new Set(matchingH.map(r => r.run_date));
+  const dates = [...dateSet].sort((a, b) => b.localeCompare(a));
+
+  const prevD = preferredGroup ? preferredGroup.run_date : dSel.value;
+  dSel.innerHTML = dates.map(d => `<option value="${esc(d)}">${esc(d)}</option>`).join('');
+  if (prevD && dates.includes(prevD)) {
+    dSel.value = prevD;
+  } else if (dates.length) {
+    dSel.value = dates[0];
+  }
+
+  syncRankModels(preferredGroup);
+}
+
+function syncRankModels(preferredGroup = null) {
+  const recs = state.allRecords || [];
+  const hVal = Number(document.getElementById('rankHorizon').value);
+  const dVal = document.getElementById('rankDate').value;
+  const mSel = document.getElementById('rankModel');
+
+  const matchingHD = recs.filter(r => Number(r.horizon_days || 28) === hVal && r.run_date === dVal);
+  const modelCounts = new Map();
+  for (const r of matchingHD) {
+    const m = r.model || 'quant-only';
+    modelCounts.set(m, (modelCounts.get(m) || 0) + 1);
+  }
+  const models = [...modelCounts.keys()];
+  const prevM = preferredGroup ? preferredGroup.model : mSel.value;
+  mSel.innerHTML = models.map(m => `<option value="${esc(m)}">${esc(m)} (${esc(modelCounts.get(m))} sp.)</option>`).join('');
+  if (prevM && models.includes(prevM)) {
+    mSel.value = prevM;
+  } else if (models.length) {
+    mSel.value = models[0];
+  }
+
+  const loaded = matchingHD.filter(r => (r.model || 'quant-only') === mSel.value);
+  loaded.sort((a, b) => {
+    const ds = Number(b.total_score || 0) - Number(a.total_score || 0);
+    if (ds !== 0) return ds;
+    return Number(b.prob_up || 0) - Number(a.prob_up || 0);
+  });
+
+  state.currentRankFiles = loaded.map(r => r.file_name);
+  document.getElementById('rankQuantumBtn').disabled = loaded.length === 0;
+  renderRankingTable(loaded);
+}
+
+function renderRankingTable(rows) {
+  const body = document.getElementById('rankingBody');
+  const info = document.getElementById('rankInfo');
+
+  if (!rows.length) {
+    info.textContent = 'Brak zapisanych prognoz dla wybranego filtra.';
+    body.innerHTML = '<tr><td colspan="9" class="muted">Brak załadowanych prognoz.</td></tr>';
+    document.getElementById('rankDetailCard').style.display = 'none';
+    return;
+  }
+
+  let rolled = 0;
+  let lastSource = '';
+  let lastAt = '';
+  let buyCount = 0;
+  for (const r of rows) {
+    const q = state.quantum[r.file_name];
+    if (q) {
+      rolled++;
+      lastSource = q.source;
+      lastAt = q.rolled_at;
+      if (q.decision === 'KUP') buyCount++;
+    }
+  }
+  const due = rows[0].due_date || '-';
+  let infoTxt = `Załadowano: ${rows.length} spółek | Termin oceny: ${due}`;
+  if (rolled > 0) {
+    infoTxt += ` | Losowanie: ${rolled}/${rows.length} (KUP: ${buyCount}, NIE: ${rolled - buyCount}) | Źródło: ${lastSource} (${lastAt})`;
+  } else {
+    infoTxt += ' | Brak jeszcze losowania kwantowego dla tego zestawu — kliknij „Losuj kwantowo (ANU)”.';
+  }
+  info.textContent = infoTxt;
+
+  body.innerHTML = rows.map(r => {
+    const tag = r.horizon_tag || horizonTag(r.horizon_days || 28);
+    const entryStr = r.entry_price > 0 ? `$${Number(r.entry_price).toFixed(2)}` : '—';
+    const sc = Number(r.total_score || 0);
+    const up = Number(r.prob_up || 0) * 100;
+    const dn = Number(r.prob_down || 0) * 100;
+    const conf = r.confidence || 'medium';
+    const mdlCls = String(r.model || '').startsWith('audit:') ? 'style="color:#86efac;"' : 'class="muted"';
+
+    let statusCell = '<span class="pill medium">OCZEKUJE</span>';
+    if (r.graded) {
+      const hit = (Number(r.prob_up) >= 0.5) === Boolean(r.outcome_up);
+      const retStr = `${r.return_pct >= 0 ? '+' : ''}${Number(r.return_pct).toFixed(1)}%`;
+      statusCell = `<span class="pill ${hit ? 'high' : 'low'}">${hit ? 'TRAFIONA' : 'NIETRAFIONA'} ${esc(retStr)}</span>`;
+    }
+
+    const q = state.quantum[r.file_name];
     let qCell = '<span class="muted">—</span>';
     if (q) {
       const isBuy = q.decision === 'KUP';
@@ -770,84 +882,67 @@ function renderRanking(d) {
       const probPct = (Number(q.prob_up) * 100).toFixed(1);
       const rollPct = Number(q.roll_pct).toFixed(1);
       qCell = `<span class="pill ${isBuy ? 'high' : 'low'}">${esc(q.decision)}</span>` +
-              `<div class="q-meta" title="Surowa liczba uint16: ${esc(q.raw_value)} | Źródło: ${esc(q.source)}">${esc(rollPct)}% ${cmp} ${esc(probPct)}%</div>`;
+              `<div class="q-meta" title="Surowa liczba uint16: ${esc(q.raw_value)} | Źródło: ${esc(q.source)} | ${esc(q.rolled_at)}">${esc(rollPct)}% ${cmp} ${esc(probPct)}%</div>`;
     }
 
-    return `<tr class="clickable ${selCls}" data-ticker="${esc(t)}">
-      <td><strong>${esc(t)}</strong><div class="muted">${esc(r.company.name)}</div></td>
-      <td>${esc(priceStr)}</td>
-      <td class="${chCls}">${esc(chStr)}</td>
+    const selCls = r.file_name === state.selectedRankFile ? 'selected' : '';
+    return `<tr class="clickable ${selCls}" data-file="${esc(r.file_name)}">
+      <td><strong>${esc(r.ticker)}</strong><div class="muted">${esc(r.company_name || '')}</div></td>
+      <td><span class="pill tag">${esc(tag)}</span></td>
+      <td>${esc(entryStr)}</td>
       <td><span class="bar-bg"><span class="bar-fill" style="width:${Math.max(0,Math.min(100,sc))}%"></span></span><strong>${sc.toFixed(1)}</strong></td>
       <td>
         <span class="pos">${up.toFixed(1)}%</span> / <span class="neg">${dn.toFixed(1)}%</span>
         <div class="prob-bar"><div class="prob-up" style="width:${Math.max(0,Math.min(100,up))}%"></div></div>
       </td>
-      <td>${Number(r.score.fundamentals).toFixed(1)}</td>
-      <td>${Number(r.score.insider_flow).toFixed(1)}</td>
-      <td>${Number(r.score.catalysts).toFixed(1)}</td>
-      <td>${Number(r.score.sentiment).toFixed(1)}</td>
-      <td class="${f4Cls}">${esc(fmtUSD(netF4))}</td>
       <td><span class="pill ${esc(conf)}">${esc(confLabel(conf))}</span></td>
+      <td ${mdlCls}>${esc(r.model)}</td>
+      <td>${statusCell}</td>
       <td>${qCell}</td>
     </tr>`;
   }).join('');
 
   body.querySelectorAll('tr.clickable').forEach(tr => {
     tr.addEventListener('click', () => {
-      state.selectedTicker = tr.dataset.ticker;
-      renderRanking(state.data);
-      renderDetail(results.find(x => x.company.ticker === state.selectedTicker));
+      state.selectedRankFile = tr.dataset.file;
+      renderRankingTable(rows);
+      const rec = rows.find(x => x.file_name === state.selectedRankFile);
+      if (rec) renderDetailInto('rankDetailCard', rec);
     });
   });
 
-  if (state.selectedTicker) {
-    const found = results.find(x => x.company.ticker === state.selectedTicker);
-    if (found) renderDetail(found);
+  if (state.selectedRankFile) {
+    const rec = rows.find(x => x.file_name === state.selectedRankFile);
+    if (rec) renderDetailInto('rankDetailCard', rec);
+    else document.getElementById('rankDetailCard').style.display = 'none';
   }
 }
 
-function renderDetail(r) {
-  const card = document.getElementById('detailCard');
-  if (!r) { card.style.display = 'none'; return; }
-  const f = r.financials;
-  const finLine = f
-    ? `Okres: ${esc(f.period_end)} | Przychody: <strong>${esc(fmtUSD(f.revenue))}</strong> (${f.revenue_yoy_pct >= 0 ? '+' : ''}${Number(f.revenue_yoy_pct).toFixed(1)}% r/r) | Marża op.: <strong>${Number(f.operating_margin).toFixed(1)}%</strong> | EPS: <strong>$${Number(f.diluted_eps).toFixed(2)}</strong> | Gotówka: ${esc(fmtUSD(f.cash_and_equiv))} | Dług: ${esc(fmtUSD(f.long_term_debt))}`
-    : 'Brak danych kwartalnych XBRL.';
-
-  const drivers = (r.forecast.key_drivers || []).map(x => `<li>${esc(x)}</li>`).join('') || '<li class="muted">Brak wyraźnych czynników wzrostu</li>';
-  const risks = (r.forecast.key_risks || []).map(x => `<li>${esc(x)}</li>`).join('') || '<li class="muted">Brak</li>';
-
-  const filings = (r.latest_filings || []).map(fl => {
-    const u = safeURL(fl.primary_doc_url);
-    const items = (fl.items && fl.items.length) ? ` [items: ${esc(fl.items.join(','))}]` : '';
-    return `<li><strong>${esc(fl.form)}</strong> (${esc(fl.filing_date)})${items} — ${u ? `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">otwórz dokument SEC</a>` : esc(fl.primary_document)}</li>`;
-  }).join('') || '<li class="muted">Brak dokumentów</li>';
-
-  const secCount = (r.latest_filings || []).length;
-  const newsLinks = (r.sources || []).slice(secCount).map((u, idx) => {
+function renderDetailInto(cardId, r) {
+  const card = document.getElementById(cardId);
+  const drivers = (r.key_drivers || []).map(x => `<li>${esc(x)}</li>`).join('') || '<li class="muted">Brak wyraźnych czynników wzrostu</li>';
+  const risks = (r.key_risks || []).map(x => `<li>${esc(x)}</li>`).join('') || '<li class="muted">Brak</li>';
+  const links = (r.sources || []).slice(0, 12).map((u, i) => {
     const s = safeURL(u);
-    return s ? `<li><a href="${esc(s)}" target="_blank" rel="noopener noreferrer">Artykuł #${idx + 1} (${esc(s.replace(/^https?:\/\//,'').slice(0,55))}...)</a></li>` : '';
-  }).filter(Boolean).join('') || '<li class="muted">Brak zapisanych linków newsowych</li>';
+    return s ? `<li><a href="${esc(s)}" target="_blank" rel="noopener noreferrer">Źródło #${i + 1} (${esc(s.replace(/^https?:\/\//,'').slice(0,60))}...)</a></li>` : '';
+  }).filter(Boolean).join('') || '<li class="muted">Brak linków</li>';
 
-  const trades = (r.insider && r.insider.notable_trades && r.insider.notable_trades.length)
-    ? r.insider.notable_trades.map(t =>
-      `<li>${esc(t.transaction_date)} — <strong>${esc(t.code === 'P' ? 'KUPNO' : 'SPRZEDAŻ')}</strong> ${esc(t.owner_name)} (${esc(t.role)}): ${esc(fmtUSD(t.value_usd))}</li>`
-    ).join('')
-    : '<li class="muted">Brak transakcji otwartorynkowych (P/S) w badanym oknie.</li>';
+  const q = state.quantum[r.file_name];
+  const qLine = q
+    ? ` | Decyzja ANU: <strong>${esc(q.decision)}</strong> (los=${Number(q.roll_pct).toFixed(1)}%, uint16=${esc(q.raw_value)}, ${esc(q.source)}, ${esc(q.rolled_at)})`
+    : '';
 
   card.innerHTML = `
-    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
-      <h2 style="margin:0;font-size:19px;">${esc(r.company.ticker)} — ${esc(r.company.name)} <span class="pill tag">${esc(horizonTag(r.forecast.horizon_days))}</span></h2>
-      <span class="muted">${esc(r.company.exchange)} | ${esc(r.company.sector)} | CIK ${esc(r.company.cik)}</span>
+    <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+      <h2 style="margin:0;font-size:18px;">${esc(r.ticker)} — ${esc(r.company_name || r.ticker)} <span class="pill tag">${esc(r.horizon_label || horizonTag(r.horizon_days))}</span> <span class="pill tag">${esc(r.run_date)} → ${esc(r.due_date)}</span></h2>
+      <span class="mono muted">${esc(r.file_name)}</span>
     </div>
-    <p style="margin:10px 0 6px;font-size:14px;">${esc(r.summary || '')}</p>
-    <div class="muted">${finLine}</div>
+    <p style="margin:10px 0 6px;font-size:14px;">${esc(r.summary || 'Brak zapisanego opisu.')}</p>
+    <div class="muted">Wynik: <strong>${Number(r.total_score || 0).toFixed(1)}</strong> | Szansa ↑: <strong>${(Number(r.prob_up)*100).toFixed(1)}%</strong> | Model: ${esc(r.model)} | Pewność: ${esc(confLabel(r.confidence))}${qLine}</div>
     <div class="detail-grid">
       <div class="subcard"><h3>Czynniki wzrostu</h3><ul>${drivers}</ul></div>
       <div class="subcard"><h3>Ryzyka</h3><ul>${risks}</ul></div>
-      <div class="subcard"><h3>Dokumenty SEC</h3><ul>${filings}</ul></div>
-      <div class="subcard"><h3>Transakcje insiderów (Form 4)</h3><ul>${trades}</ul></div>
-      <div class="subcard" style="grid-column:1 / -1;"><h3>Źródła newsowe</h3><ul>${newsLinks}</ul></div>
+      <div class="subcard" style="grid-column:1 / -1;"><h3>Źródła</h3><ul>${links}</ul></div>
     </div>
   `;
   card.style.display = 'block';
@@ -976,37 +1071,12 @@ function renderLedgerView() {
       renderLedgerView();
       try {
         const rec = await api('/api/prediction?file=' + encodeURIComponent(state.selectedFile));
-        renderPredDetail(rec);
+        renderDetailInto('predDetailCard', rec);
       } catch (e) {
         showNotice(e.message, 'err');
       }
     });
   });
-}
-
-function renderPredDetail(r) {
-  const card = document.getElementById('predDetailCard');
-  const drivers = (r.key_drivers || []).map(x => `<li>${esc(x)}</li>`).join('') || '<li class="muted">Brak</li>';
-  const risks = (r.key_risks || []).map(x => `<li>${esc(x)}</li>`).join('') || '<li class="muted">Brak</li>';
-  const links = (r.sources || []).slice(0, 12).map((u, i) => {
-    const s = safeURL(u);
-    return s ? `<li><a href="${esc(s)}" target="_blank" rel="noopener noreferrer">Źródło #${i + 1} (${esc(s.replace(/^https?:\/\//,'').slice(0,60))}...)</a></li>` : '';
-  }).filter(Boolean).join('') || '<li class="muted">Brak linków</li>';
-
-  card.innerHTML = `
-    <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;">
-      <h2 style="margin:0;font-size:18px;">${esc(r.ticker)} — ${esc(r.horizon_label || horizonTag(r.horizon_days))} <span class="pill tag">${esc(r.run_date)} → ${esc(r.due_date)}</span></h2>
-      <span class="mono muted">${esc(r.file_name)}</span>
-    </div>
-    <p style="margin:10px 0 6px;font-size:14px;">${esc(r.summary || 'Brak zapisanego opisu.')}</p>
-    <div class="muted">Wynik: <strong>${Number(r.total_score || 0).toFixed(1)}</strong> | Szansa ↑: <strong>${(Number(r.prob_up)*100).toFixed(1)}%</strong> | Model: ${esc(r.model)} | Pewność: ${esc(confLabel(r.confidence))}</div>
-    <div class="detail-grid">
-      <div class="subcard"><h3>Czynniki wzrostu</h3><ul>${drivers}</ul></div>
-      <div class="subcard"><h3>Ryzyka</h3><ul>${risks}</ul></div>
-      <div class="subcard" style="grid-column:1 / -1;"><h3>Źródła</h3><ul>${links}</ul></div>
-    </div>
-  `;
-  card.style.display = 'block';
 }
 
 async function loadReviews() {
@@ -1064,11 +1134,11 @@ function startPolling() {
         if (st.last_error) {
           showNotice('Błąd analizy: ' + st.last_error, 'err');
         } else if (st.run_seq !== state.lastSeq) {
-          showNotice('Analiza zakończona — zapisano pliki prognoz, raport AI oraz decyzje kwantowe.', 'ok');
+          showNotice('Analiza zakończona — załadowano nowe prognozy do zakładki „Ranking i losowanie”.', 'ok');
         }
         state.lastSeq = st.run_seq;
         await loadState();
-        await loadLedger();
+        await loadLedger(true);
         await loadReviews();
       }
     } catch {}
@@ -1078,13 +1148,12 @@ function startPolling() {
 async function loadState() {
   const d = await api('/api/state');
   state.data = d;
+  state.quantum = d.quantum || {};
   state.lastSeq = d.run_seq;
   if (!state.modelsLoaded) {
     populateModels(d.models || [], d.default_model, d.default_thinking || '');
     state.modelsLoaded = true;
-    if (d.has_gemini_key) {
-      refreshModelsFromAPI(true);
-    }
+    if (d.has_gemini_key) refreshModelsFromAPI(true);
   }
   if (!state.horizonLoaded) {
     populateHorizons(d.horizons || [], d.default_horizon);
@@ -1097,10 +1166,10 @@ async function loadState() {
     state.horizonLoaded = true;
   }
   document.getElementById('dirInfo').textContent = `Folder: ${d.predictions_dir || 'data/predictions'}`;
+  document.getElementById('runInfo').textContent = d.model_used ? `Ostatni bieg: ${d.model_used} (${d.horizon_label || '-'})` : '';
   renderBadges(d);
   renderMacro(d.market);
   renderWorldNews(d.world_news || []);
-  renderRanking(d);
   renderWatchlist(d.watchlist);
   renderLogs(d.logs, d.running);
   renderFallbackPrompt(d.pending_fallback || null);
@@ -1108,11 +1177,19 @@ async function loadState() {
   if (d.running) startPolling();
 }
 
-async function loadLedger() {
+async function loadLedger(jumpToNewest = false, preferredGroup = null) {
   const payload = await api('/api/ledger');
   state.allRecords = payload.records || [];
   populateModelFilter(state.allRecords);
   renderLedgerView();
+  if (preferredGroup) {
+    syncRankSelectors(preferredGroup);
+  } else if (jumpToNewest && state.allRecords.length) {
+    const r = state.allRecords[0];
+    syncRankSelectors({horizon_days: r.horizon_days || 28, run_date: r.run_date, model: r.model || 'quant-only'});
+  } else {
+    syncRankSelectors();
+  }
 }
 
 document.querySelectorAll('.tab').forEach(tab => {
@@ -1126,6 +1203,41 @@ document.querySelectorAll('.tab').forEach(tab => {
 
 document.getElementById('fallbackAcceptBtn').addEventListener('click', () => sendFallbackDecision(true));
 document.getElementById('fallbackRejectBtn').addEventListener('click', () => sendFallbackDecision(false));
+
+document.getElementById('rankHorizon').addEventListener('change', () => { state.selectedRankFile = null; syncRankDatesAndModels(); });
+document.getElementById('rankDate').addEventListener('change', () => { state.selectedRankFile = null; syncRankModels(); });
+document.getElementById('rankModel').addEventListener('change', () => { state.selectedRankFile = null; syncRankModels(); });
+
+document.getElementById('rankQuantumBtn').addEventListener('click', async () => {
+  if (!state.currentRankFiles.length) {
+    showNotice('Brak wybranych prognoz do losowania.', 'err');
+    return;
+  }
+  const alreadyAllRolled = state.currentRankFiles.every(f => Boolean(state.quantum[f]));
+  if (alreadyAllRolled && !confirm('Dla tego zestawu wykonano już losowanie kwantowe. Wylosować ponownie (zużyje 1 zapytanie ANU)?')) {
+    return;
+  }
+  const btn = document.getElementById('rankQuantumBtn');
+  btn.disabled = true;
+  btn.textContent = '⏳ Losuję w Australii...';
+  try {
+    const res = await api('/api/quantum/roll', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({files: state.currentRankFiles})
+    });
+    state.quantum = res.quantum || {};
+    syncRankModels();
+    const kind = String(res.quantum_source || '').includes('ANU') ? 'ok' : '';
+    const extra = res.quantum_warning ? ` (${res.quantum_warning})` : '';
+    showNotice(`Wylosowano ${res.rolled_count} decyzji KUP/NIE — źródło: ${res.quantum_source}${extra}`, kind);
+  } catch (e) {
+    showNotice(e.message, 'err');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '🎲 Losuj kwantowo (ANU)';
+  }
+});
 
 document.getElementById('modelSelect').addEventListener('change', e => {
   try { localStorage.setItem('akcje_model', e.target.value); } catch {}
@@ -1154,28 +1266,6 @@ document.getElementById('reviewSelect').addEventListener('change', e => loadSele
 
 document.getElementById('refreshModelsBtn').addEventListener('click', () => refreshModelsFromAPI(false));
 document.getElementById('refreshReviewModelsBtn').addEventListener('click', () => refreshModelsFromAPI(false));
-
-document.getElementById('quantumBtn').addEventListener('click', async () => {
-  const btn = document.getElementById('quantumBtn');
-  btn.disabled = true;
-  btn.textContent = '⏳ Losuję w Australii...';
-  try {
-    const res = await api('/api/quantum/roll', {method: 'POST'});
-    state.data.quantum = res.quantum;
-    state.data.quantum_source = res.quantum_source;
-    state.data.quantum_warning = res.quantum_warning;
-    state.data.quantum_at = res.quantum_at;
-    renderRanking(state.data);
-    const kind = String(res.quantum_source || '').includes('ANU') ? 'ok' : '';
-    const extra = res.quantum_warning ? ` (${res.quantum_warning})` : '';
-    showNotice(`Wylosowano decyzje KUP/NIE — źródło: ${res.quantum_source}${extra}`, kind);
-  } catch (e) {
-    showNotice(e.message, 'err');
-  } finally {
-    btn.disabled = false;
-    btn.textContent = '🎲 Losuj kwantowo (ANU)';
-  }
-});
 
 document.getElementById('copyReviewBtn').addEventListener('click', async () => {
   if (!state.currentReviewText) { showNotice('Brak raportu do skopiowania.', 'err'); return; }
@@ -1238,11 +1328,13 @@ document.getElementById('applyAuditBtn').addEventListener('click', async () => {
     state.allRecords = res.records || [];
     populateModelFilter(state.allRecords);
     renderLedgerView();
+    if (res.group) syncRankSelectors(res.group);
+    else syncRankSelectors();
     const warnTxt = (res.warnings && res.warnings.length) ? ' Uwagi: ' + res.warnings.join('; ') : '';
     statusEl.textContent = `Zapisano ${res.saved_count} osobnych plików.`;
-    showNotice(`Zapisano ${res.saved_count} skorygowanych prognoz (model audit:*).${warnTxt}`, 'ok');
+    showNotice(`Zapisano ${res.saved_count} skorygowanych prognoz i załadowano je w zakładce „Ranking i losowanie”.${warnTxt}`, 'ok');
     document.getElementById('auditInput').value = '';
-    document.querySelector('.tab[data-tab="history"]').click();
+    document.querySelector('.tab[data-tab="ranking"]').click();
   } catch (e) {
     statusEl.textContent = '';
     showNotice(e.message, 'err');
@@ -1290,6 +1382,7 @@ document.getElementById('gradeBtn').addEventListener('click', async () => {
     state.allRecords = res.records || [];
     populateModelFilter(state.allRecords);
     renderLedgerView();
+    syncRankSelectors();
     document.querySelector('.tab[data-tab="history"]').click();
     showNotice(`Nowo ocenione: ${res.report.NewlyGraded} | Łącznie ocenione: ${res.report.TotalGraded} | Oczekujące: ${res.report.PendingCount}`, 'ok');
   } catch (e) {
@@ -1328,7 +1421,7 @@ document.getElementById('addForm').addEventListener('submit', async e => {
 });
 
 loadState()
-  .then(() => Promise.all([loadLedger(), loadReviews()]))
+  .then(() => Promise.all([loadLedger(true), loadReviews()]))
   .catch(err => showNotice(err.message, 'err'));
 </script>
 </body>

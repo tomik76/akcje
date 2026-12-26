@@ -163,14 +163,15 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 	runTime := now.Format("15:04:05")
 	dueDate := now.AddDate(0, 0, normDays).Format("2006-01-02")
 
-	// Phase 1: gather all market, SEC, Form 4, and news data once (reused if switching models!).
+	// Phase 1: gather all market, SEC, Form 4, and news data once (reused if switching models).
 	gathered := make([]gatheredCompany, 0, len(companies))
 	prices := make(map[string]*collector.PriceSnapshot, len(companies))
 	newsByTicker := make(map[string][]models.SourceDocument, len(companies))
 
 	for idx, comp := range companies {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			emit("Przekroczono limit czasu podczas pobierania danych — zapisuję dotychczas zebrane spółki (%d).", len(gathered))
+			break
 		}
 		emit("[%d/%d] Pobieram dane %s (%s)...", idx+1, len(companies), comp.Ticker, comp.Name)
 
@@ -253,7 +254,7 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 	usedModelsSet := make(map[string]struct{})
 
 	askSwitchModel := func(failedClient *analyzer.Client, failErr error) *analyzer.Client {
-		if opts.PromptFallback == nil || apiKey == "" {
+		if opts.PromptFallback == nil || apiKey == "" || ctx.Err() != nil {
 			return nil
 		}
 		for {
@@ -272,12 +273,13 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 				emit("Przełączam model AI: %s -> %s", failedClient.DisplayModel(), cand.DisplayModel())
 				return cand
 			}
-			emit("Użytkownik zrezygnował z przełączenia na %s — przechodzę do fallbacku bez LLM.", cand.DisplayModel())
+			emit("Użytkownik zrezygnował z przełączenia na %s — przechodzę do fallbacku bez LLM i zapisuję wyniki.", cand.DisplayModel())
 			return nil
 		}
 	}
 
 	if activeClient != nil && len(gathered) > 0 {
+		lastDisplay := activeClient.DisplayModel()
 		if opts.BatchMode {
 			batchInputs := make([]analyzer.CompanyInput, 0, len(gathered))
 			for _, g := range gathered {
@@ -295,39 +297,57 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 			}
 
 			for activeClient != nil {
-				emit("Wysyłam BATCH (%d spółek w 1 zapytaniu) do %s...", len(batchInputs), activeClient.DisplayModel())
+				if ctx.Err() != nil {
+					emit("Przekroczono limit czasu biegu — zapisuję wyniki bez LLM.")
+					for _, g := range gathered {
+						modelByTicker[g.comp.Ticker] = "fallback:" + lastDisplay
+						llmFail++
+					}
+					break
+				}
+				lastDisplay = activeClient.DisplayModel()
+				emit("Wysyłam BATCH (%d spółek w 1 zapytaniu) do %s...", len(batchInputs), lastDisplay)
 				sigMap, bErr := activeClient.AnalyzeBatch(ctx, batchInputs, asOf, normDays, combinedMacro, worldNews)
 				if bErr == nil && len(sigMap) > 0 {
-					usedModelsSet[activeClient.DisplayModel()] = struct{}{}
+					usedModelsSet[lastDisplay] = struct{}{}
 					for _, g := range gathered {
 						if sig, ok := sigMap[g.comp.Ticker]; ok && sig != nil {
 							signalsByTicker[g.comp.Ticker] = sig
-							modelByTicker[g.comp.Ticker] = activeClient.DisplayModel()
+							modelByTicker[g.comp.Ticker] = lastDisplay
 							llmOK++
 						} else {
-							modelByTicker[g.comp.Ticker] = "fallback:" + activeClient.DisplayModel()
+							modelByTicker[g.comp.Ticker] = "fallback:" + lastDisplay
 							llmFail++
 						}
 					}
-					emit("BATCH OK (%s): otrzymano %d/%d spółek.", activeClient.DisplayModel(), llmOK, len(gathered))
+					emit("BATCH OK (%s): otrzymano %d/%d spółek.", lastDisplay, llmOK, len(gathered))
 					break
 				}
-				emit("ostrzeżenie (BATCH %s): %v", activeClient.DisplayModel(), bErr)
+				emit("ostrzeżenie (BATCH %s): %v", lastDisplay, bErr)
 				nextClient := askSwitchModel(activeClient, bErr)
 				if nextClient == nil {
 					for _, g := range gathered {
-						modelByTicker[g.comp.Ticker] = "fallback:" + activeClient.DisplayModel()
+						modelByTicker[g.comp.Ticker] = "fallback:" + lastDisplay
 						llmFail++
 					}
 					break
 				}
 				activeClient = nextClient
+				lastDisplay = activeClient.DisplayModel()
 			}
 		} else {
+			skipRemaining := false
 			for _, g := range gathered {
-				if ctx.Err() != nil {
-					return nil, ctx.Err()
+				if skipRemaining || ctx.Err() != nil {
+					if ctx.Err() != nil && !skipRemaining {
+						emit("Przekroczono limit czasu biegu — zapisuję dotychczasowe wyniki bez dalszych zapytań LLM.")
+						skipRemaining = true
+					}
+					modelByTicker[g.comp.Ticker] = "fallback:" + lastDisplay
+					llmFail++
+					continue
 				}
+
 				companyMacro := combinedMacro
 				if g.priceLine != "" {
 					if companyMacro != "" {
@@ -350,29 +370,40 @@ func Run(ctx context.Context, opts Options, logFn func(string)) (*RunResult, err
 				}
 
 				for {
+					lastDisplay = activeClient.DisplayModel()
 					sig, sErr := activeClient.AnalyzeCompany(ctx, in)
 					if sErr == nil && sig != nil {
 						signalsByTicker[g.comp.Ticker] = sig
-						modelByTicker[g.comp.Ticker] = activeClient.DisplayModel()
-						usedModelsSet[activeClient.DisplayModel()] = struct{}{}
+						modelByTicker[g.comp.Ticker] = lastDisplay
+						usedModelsSet[lastDisplay] = struct{}{}
 						llmOK++
-						emit("  LLM OK %s (%s)", g.comp.Ticker, activeClient.DisplayModel())
+						emit("  LLM OK %s (%s)", g.comp.Ticker, lastDisplay)
 						break
 					}
-					emit("  ostrzeżenie (LLM %s) %s: %v", activeClient.DisplayModel(), g.comp.Ticker, sErr)
+					if ctx.Err() != nil {
+						emit("Przekroczono limit czasu biegu (%s) — zapisuję dotychczasowe wyniki bez dalszych zapytań LLM.", g.comp.Ticker)
+						modelByTicker[g.comp.Ticker] = "fallback:" + lastDisplay
+						llmFail++
+						skipRemaining = true
+						break
+					}
+					emit("  ostrzeżenie (LLM %s) %s: %v", lastDisplay, g.comp.Ticker, sErr)
 					nextClient := askSwitchModel(activeClient, sErr)
 					if nextClient == nil {
-						modelByTicker[g.comp.Ticker] = "fallback:" + activeClient.DisplayModel()
+						// Stop calling the failing model for all remaining companies and save immediately.
+						modelByTicker[g.comp.Ticker] = "fallback:" + lastDisplay
 						llmFail++
+						skipRemaining = true
 						break
 					}
 					activeClient = nextClient
+					lastDisplay = activeClient.DisplayModel()
 				}
 			}
 		}
 	}
 
-	// Phase 3: scoring, separate prediction files, and Markdown audit report.
+	// Phase 3: scoring, separate prediction files, and Markdown audit report (always saved, even after timeout/abort).
 	results := make([]models.AnalysisResult, 0, len(gathered))
 	predRecords := make([]storage.PredictionRecord, 0, len(gathered))
 

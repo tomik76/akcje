@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -47,8 +48,9 @@ type FallbackPrompt struct {
 	NextModel   string `json:"next_model"`
 }
 
-// QuantumDecision stores one binary KUP/NIE draw weighted by prob_up.
+// QuantumDecision stores one binary KUP/NIE draw weighted by a specific prediction file's prob_up.
 type QuantumDecision struct {
+	FileName string  `json:"file_name"`
 	Ticker   string  `json:"ticker"`
 	RawValue uint16  `json:"raw_value"`
 	RollPct  float64 `json:"roll_pct"`
@@ -60,16 +62,15 @@ type QuantumDecision struct {
 
 // Server serves the embedded dashboard and JSON API on localhost.
 type Server struct {
-	cfg    Config
-	market *collector.MarketClient
+	cfg         Config
+	quantumPath string
+	market      *collector.MarketClient
 
 	mu              sync.Mutex
 	running         bool
 	runSeq          int
 	lastErr         string
 	logs            []string
-	results         []models.AnalysisResult
-	prices          map[string]*collector.PriceSnapshot
 	worldNews       []models.SourceDocument
 	marketCtx       models.MarketContext
 	modelUsed       string
@@ -78,13 +79,10 @@ type Server struct {
 	fallbackSeq     int
 	pendingFallback *FallbackPrompt
 	fallbackCh      chan bool
-	quantum         map[string]QuantumDecision
-	quantumSource   string
-	quantumWarning  string
-	quantumAt       string
+	quantum         map[string]QuantumDecision // keyed by prediction file_name
 }
 
-// NewServer constructs a Server and preloads the latest saved JSON snapshot if present.
+// NewServer constructs a Server and preloads persisted quantum decisions and latest macro context.
 func NewServer(cfg Config) *Server {
 	if strings.TrimSpace(cfg.Addr) == "" {
 		cfg.Addr = "127.0.0.1:8080"
@@ -101,19 +99,23 @@ func NewServer(cfg Config) *Server {
 	normDays, _, hLabel := scoring.NormalizeHorizon(cfg.DefaultHorizon)
 	cfg.DefaultHorizon = normDays
 
+	cleanPredDir := filepath.Clean(cfg.PredictionsDir)
+	qPath := filepath.Join(filepath.Dir(cleanPredDir), "quantum_decisions.json")
+
 	s := &Server{
 		cfg:          cfg,
+		quantumPath:  qPath,
 		market:       collector.NewMarketClient(),
-		prices:       make(map[string]*collector.PriceSnapshot),
 		quantum:      make(map[string]QuantumDecision),
 		modelUsed:    cfg.DefaultModel,
 		horizonLabel: hLabel,
 	}
-	s.preloadSnapshot()
+	s.preloadMacro()
+	s.loadQuantumDecisions()
 	return s
 }
 
-func (s *Server) preloadSnapshot() {
+func (s *Server) preloadMacro() {
 	if strings.TrimSpace(s.cfg.OutPath) == "" {
 		return
 	}
@@ -125,9 +127,62 @@ func (s *Server) preloadSnapshot() {
 	if err := json.Unmarshal(data, &res); err != nil || len(res) == 0 {
 		return
 	}
-	s.results = res
 	s.marketCtx = res[0].Market
 	_, _, s.horizonLabel = scoring.NormalizeHorizon(res[0].Forecast.HorizonDays)
+}
+
+func (s *Server) loadQuantumDecisions() {
+	data, err := os.ReadFile(s.quantumPath)
+	if err != nil {
+		return
+	}
+	var loaded map[string]QuantumDecision
+	if err := json.Unmarshal(data, &loaded); err != nil || loaded == nil {
+		return
+	}
+	s.quantum = loaded
+}
+
+func saveQuantumMapAtomic(path string, dataMap map[string]QuantumDecision) error {
+	dir := filepath.Dir(path)
+	if dir != "." && dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
+	data, err := json.MarshalIndent(dataMap, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+
+	tmpDir := dir
+	if tmpDir == "" {
+		tmpDir = "."
+	}
+	tmp, err := os.CreateTemp(tmpDir, ".quantum-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // ListenAndServe starts the localhost HTTP server.
@@ -174,15 +229,6 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	wl, _ := watchlist.Load(s.cfg.WatchlistPath)
 
 	s.mu.Lock()
-	results := s.results
-	prices := make(map[string]float64, len(s.prices))
-	chg4W := make(map[string]float64, len(s.prices))
-	for k, v := range s.prices {
-		if v != nil {
-			prices[k] = v.Price
-			chg4W[k] = v.Return4WPct
-		}
-	}
 	worldNews := s.worldNews
 	market := s.marketCtx
 	running := s.running
@@ -197,16 +243,10 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	for k, v := range s.quantum {
 		qCopy[k] = v
 	}
-	qSource := s.quantumSource
-	qWarn := s.quantumWarning
-	qAt := s.quantumAt
 	s.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"watchlist":        wl,
-		"results":          results,
-		"prices":           prices,
-		"changes_4w":       chg4W,
 		"world_news":       worldNews,
 		"market":           market,
 		"models":           analyzer.DefaultModels(),
@@ -228,9 +268,6 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		"logs":             logs,
 		"pending_fallback": pending,
 		"quantum":          qCopy,
-		"quantum_source":   qSource,
-		"quantum_warning":  qWarn,
-		"quantum_at":       qAt,
 	})
 }
 
@@ -252,60 +289,82 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleQuantumRoll fetches real ANU QRNG numbers in 1 request for the exact prediction
+// files passed in {"files": [...]} and persists the decisions keyed by file_name.
 func (s *Server) handleQuantumRoll(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	resCopy := append([]models.AnalysisResult(nil), s.results...)
-	s.mu.Unlock()
+	var req struct {
+		Files []string `json:"files"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Nieprawidłowe dane JSON.")
+		return
+	}
+	if len(req.Files) == 0 {
+		writeError(w, http.StatusBadRequest, "Brak wybranych plików prognoz do losowania.")
+		return
+	}
 
-	if len(resCopy) == 0 {
-		writeError(w, http.StatusBadRequest, "Brak wyników w tabeli — najpierw uruchom analizę.")
+	targets := make([]storage.PredictionRecord, 0, len(req.Files))
+	for _, fname := range req.Files {
+		rec, err := storage.ReadFile(s.cfg.PredictionsDir, fname)
+		if err != nil {
+			continue
+		}
+		if rec.FileName == "" {
+			rec.FileName = fname
+		}
+		targets = append(targets, rec)
+	}
+	if len(targets) == 0 {
+		writeError(w, http.StatusBadRequest, "Nie udało się odczytać żadnych wybranych plików prognoz.")
 		return
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 	defer cancel()
 
-	decisions, source, warning, rolledAt := s.computeQuantumDecisions(ctx, resCopy)
+	anuKey := strings.TrimSpace(os.Getenv("ANU_QRNG_API_KEY"))
+	qrng := collector.FetchQuantumUint16(ctx, len(targets), anuKey)
+	rolledAt := time.Now().Format("2006-01-02 15:04:05")
 
 	s.mu.Lock()
-	s.quantum = decisions
-	s.quantumSource = source
-	s.quantumWarning = warning
-	s.quantumAt = rolledAt
-	s.mu.Unlock()
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"quantum":         decisions,
-		"quantum_source":  source,
-		"quantum_warning": warning,
-		"quantum_at":      rolledAt,
-	})
-}
-
-func (s *Server) computeQuantumDecisions(ctx context.Context, results []models.AnalysisResult) (map[string]QuantumDecision, string, string, string) {
-	anuKey := strings.TrimSpace(os.Getenv("ANU_QRNG_API_KEY"))
-	qrng := collector.FetchQuantumUint16(ctx, len(results), anuKey)
-	rolledAt := time.Now().Format("15:04:05")
-
-	decisions := make(map[string]QuantumDecision, len(results))
-	for i, r := range results {
+	for i, rec := range targets {
 		raw := qrng.Values[i]
 		roll := float64(raw) / 65536.0
 		decision := "NIE"
-		if roll < r.Forecast.ProbUp {
+		if roll < rec.ProbUp {
 			decision = "KUP"
 		}
-		decisions[r.Company.Ticker] = QuantumDecision{
-			Ticker:   r.Company.Ticker,
+		s.quantum[rec.FileName] = QuantumDecision{
+			FileName: rec.FileName,
+			Ticker:   rec.Ticker,
 			RawValue: raw,
 			RollPct:  math.Round(roll*1000) / 10,
-			ProbUp:   r.Forecast.ProbUp,
+			ProbUp:   rec.ProbUp,
 			Decision: decision,
 			Source:   qrng.Source,
 			RolledAt: rolledAt,
 		}
 	}
-	return decisions, qrng.Source, qrng.Warning, rolledAt
+	qCopy := make(map[string]QuantumDecision, len(s.quantum))
+	for k, v := range s.quantum {
+		qCopy[k] = v
+	}
+	s.mu.Unlock()
+
+	if err := saveQuantumMapAtomic(s.quantumPath, qCopy); err != nil {
+		writeError(w, http.StatusInternalServerError, "Nie udało się zapisać wyników losowania: "+err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"quantum":         qCopy,
+		"quantum_source":  qrng.Source,
+		"quantum_warning": qrng.Warning,
+		"quantum_at":      rolledAt,
+		"rolled_count":    len(targets),
+	})
 }
 
 func (s *Server) handleFallbackDecide(w http.ResponseWriter, r *http.Request) {
@@ -597,15 +656,6 @@ func (s *Server) executeRun(opts agent.Options) {
 
 	res, err := agent.Run(ctx, opts, appendLog)
 
-	var qDec map[string]QuantumDecision
-	var qSource, qWarn, qAt string
-	if err == nil && len(res.Results) > 0 {
-		qCtx, qCancel := context.WithTimeout(context.Background(), 12*time.Second)
-		qDec, qSource, qWarn, qAt = s.computeQuantumDecisions(qCtx, res.Results)
-		qCancel()
-		appendLog(fmt.Sprintf("Losowanie kwantowe (%s) gotowe dla %d spółek.", qSource, len(qDec)))
-	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.running = false
@@ -617,18 +667,12 @@ func (s *Server) executeRun(opts agent.Options) {
 		s.logs = append(s.logs, time.Now().Format("15:04:05")+"  BŁĄD: "+err.Error())
 		return
 	}
-	s.results = res.Results
-	s.prices = res.Prices
 	s.worldNews = res.WorldNews
 	s.marketCtx = res.Market
 	s.modelUsed = res.ModelUsed
 	s.horizonLabel = res.HorizonLabel
 	s.lastReview = res.ReviewReportPath
-	s.quantum = qDec
-	s.quantumSource = qSource
-	s.quantumWarning = qWarn
-	s.quantumAt = qAt
-	s.logs = append(s.logs, fmt.Sprintf("%s  Zakończono: %d spółek (model: %s, horyzont: %s, plików: %d).",
+	s.logs = append(s.logs, fmt.Sprintf("%s  Zakończono: %d spółek (model: %s, horyzont: %s, plików: %d). Losowanie ANU uruchomisz w zakładce „Ranking i losowanie”.",
 		time.Now().Format("15:04:05"), len(res.Results), res.ModelUsed, res.HorizonLabel, len(res.SavedFiles)))
 }
 
@@ -891,11 +935,17 @@ func (s *Server) handleApplyAudit(w http.ResponseWriter, r *http.Request) {
 	}
 	recs, _ := storage.LoadDir(s.cfg.PredictionsDir)
 
+	last := toSave[0]
 	writeJSON(w, http.StatusOK, map[string]any{
 		"saved_count": len(paths),
 		"saved_files": paths,
 		"warnings":    warnings,
 		"records":     recs,
+		"group": map[string]any{
+			"horizon_days": last.HorizonDays,
+			"run_date":     last.RunDate,
+			"model":        last.Model,
+		},
 	})
 }
 

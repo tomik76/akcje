@@ -26,15 +26,15 @@ type QRNGResult struct {
 }
 
 type anuQRNGResponse struct {
-	Type    string   `json:"type"`
-	Length  int      `json:"length"`
-	Data    []uint16 `json:"data"`
-	Success bool     `json:"success"`
+	Type    string          `json:"type"`
+	Length  json.RawMessage `json:"length"` // AQN returns "10" (string), legacy returns 10 (int)
+	Data    []uint16        `json:"data"`
+	Success bool            `json:"success"`
 }
 
 // FetchQuantumUint16 fetches count uint16 values (0..65535) in a single HTTP request:
 //  1. Official ANU Quantum Numbers API (if apiKey is set)
-//  2. Legacy keyless ANU QRNG endpoint (limited to 1 req/min)
+//  2. Legacy keyless ANU QRNG endpoint (being retired, limited to 1 req/min)
 //  3. Local cryptographic OS RNG (crypto/rand) as an explicit fallback
 func FetchQuantumUint16(ctx context.Context, count int, apiKey string) QRNGResult {
 	if count < 1 {
@@ -118,7 +118,6 @@ func fetchANU(ctx context.Context, client *http.Client, url, apiKey string) ([]u
 
 	var parsed anuQRNGResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		// Legacy ANU returns HTTP 200 plain text when rate-limited (1 req/min).
 		msg := strings.TrimSpace(string(body))
 		if len(msg) > 120 {
 			msg = msg[:120]
